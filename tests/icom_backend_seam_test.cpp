@@ -1,0 +1,2718 @@
+// Socket-free IcomCivBackend seam policy. An unstarted IcomSession stands in
+// for the transport: setters enqueue on the production CI-V scheduler, the
+// dispatched frames are read back from the backend's own trace, and radio
+// replies enter onCivFrame directly. No socket, peer, or event-loop wait.
+#include "core/backends/icom/IcomCivBackend.h"
+#include "core/backends/icom/IcomSession.h"
+#include "core/backends/icom/IcomStream.h"
+#include "core/backends/icom/IcomProtocol.h"
+#include "core/backends/icom/IcomSettings.h"
+#include "models/RadioModel.h"
+#include "TxTestAuthority.h"
+#include "TestSettingsProfile.h"
+#include "core/AppSettings.h"
+
+#include <QCoreApplication>
+#include <QEvent>
+#include <QLoggingCategory>
+#include <QPointer>
+#include <QSignalSpy>
+#include <QStringList>
+#include <QTimer>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace AetherSDR;
+using namespace AetherSDR::icom;
+
+namespace AetherSDR::icom {
+
+struct IcomStreamTestAccess {
+    using Frames = std::vector<std::vector<std::uint8_t>>;
+
+    static IcomStream* ready(QObject* parent, Frames* frames = nullptr)
+    {
+        auto* stream = new IcomStream(parent);
+        stream->m_testWriter = [frames](std::span<const std::uint8_t> packet) {
+            const auto payload = serialPayload(packet);
+            if (frames && !payload.empty()) {
+                frames->emplace_back(payload.begin(), payload.end());
+            }
+        };
+        stream->m_ready = true;
+        return stream;
+    }
+};
+
+struct IcomCivBackendTestAccess {
+    static void prepare(IcomCivBackend& b, const char* modelName,
+                        std::uint64_t generation = 1)
+    {
+        const IcomModel* model = modelForName(modelName);
+        b.m_model = model ? model : modelForId(0xA4);
+        b.m_session = std::make_unique<IcomSession>();
+        b.m_session->setCivAddress(b.m_model->civAddress);
+        b.m_civReported = b.m_model->civAddress;
+        b.m_civModelId = b.m_model->civAddress;
+        b.m_connected = true;
+        b.m_sessionGeneration = generation;
+        b.m_mode = CivMode::Usb;
+        b.m_frequencyHz = 14'100'000;
+    }
+    static void ownStream(IcomCivBackend& b, IcomStreamTestAccess::Frames* frames = nullptr)
+    {
+        IcomSession& session = *b.m_session;
+        session.m_control = IcomStreamTestAccess::ready(&session);
+        session.m_serial = IcomStreamTestAccess::ready(&session, frames);
+        session.m_advertisedCivAddress = b.m_model->civAddress;
+        session.m_connected = session.m_authOk = session.m_haveRadioId = session.m_streamGranted = true;
+    }
+    static void deliver(IcomCivBackend& b, CivFrame frame, std::uint64_t generation = 1,
+                        std::uint8_t destination = kControllerAddress)
+    {
+        frame.to = destination;
+        frame.from = b.m_session->civAddress();
+        b.onCivFrame(frame, generation);
+    }
+    static IcomSession* session(const IcomCivBackend& b) { return b.m_session.get(); }
+    static void expectPttConfirmation(IcomCivBackend& b, bool keyed)
+    {
+        b.m_keyed = !keyed;
+        b.m_pendingPttIntent = keyed;
+        b.m_pendingPttUntilMs = b.nowMs() + 1000;
+    }
+    // Every frame the backend dispatched (its trace) or still holds queued.
+    static std::vector<CivFrame> issued(const IcomCivBackend& b)
+    {
+        std::vector<CivFrame> out;
+        for (const IcomCivBackend::CivTraceEntry& entry : b.m_civTrace) {
+            if (!entry.outbound) {
+                continue;
+            }
+            std::vector<std::uint8_t> bytes;
+            for (const QString& octet : entry.hex.split(QLatin1Char(' '))) {
+                bytes.push_back(static_cast<std::uint8_t>(octet.toUInt(nullptr, 16)));
+            }
+            if (auto f = parseFrame(bytes)) {
+                out.push_back(*f);
+            }
+        }
+        for (const auto& queued : b.m_civScheduler.m_queue) {
+            if (auto f = parseFrame(queued.request.frame)) {
+                out.push_back(*f);
+            }
+        }
+        return out;
+    }
+    static void forget(IcomCivBackend& b)
+    {
+        b.m_civTrace.clear();
+        (void)b.m_civScheduler.reset();
+    }
+    // Clear only the trace: what is in flight and queued stays so.
+    static void forgetSent(IcomCivBackend& b) { b.m_civTrace.clear(); }
+    // Drain by letting each in-flight transaction time out on a future clock.
+    static void settle(IcomCivBackend& b)
+    {
+        qint64 t = std::max<qint64>(b.nowMs(), b.m_civScheduler.stats().lastDispatchMs);
+        for (int i = 0; i < 128 && !b.m_civScheduler.idle(); ++i) {
+            t += IcomCivScheduler::kReadTimeoutMs + 1;
+            b.pumpCiv(t);
+        }
+    }
+    // Operator picked SCROLL-F; the startup writes themselves are not under test.
+    static void scrollF(IcomCivBackend& b)
+    {
+        b.m_scopeView = IcomCivBackend::ScopeView::ScrollF;
+        b.m_scopeStarted = true;
+    }
+    // Run the one-turn deferrals, then flush a throttled edge write now
+    // rather than after its real 200 ms, so the tests never race the clock.
+    static void settleScope(IcomCivBackend& b)
+    {
+        QCoreApplication::processEvents();
+        if (b.m_scopeEdgeWriteTimer && b.m_scopeEdgeWriteTimer->isActive()) {
+            b.m_scopeEdgeWriteTimer->stop();
+            b.flushScopeEdgeWrite();
+        }
+    }
+    static void armThrottle(IcomCivBackend& b) { b.m_scopeLastEdgeWriteMs = b.nowMs(); }
+    // Date the current scope's last sweep in the past, so the other selector
+    // reads as a MAIN/SUB switch rather than Dual-scope interleave.
+    static void ageScopeSelector(IcomCivBackend& b, qint64 ms)
+    {
+        if (b.m_scopeSelectorSeenAtMs) {
+            *b.m_scopeSelectorSeenAtMs -= ms;
+        }
+    }
+    // Date the newest commanded tune in the past, so a frequency echo that
+    // follows it is unambiguously an answer (the clock can read 0 in a test).
+    static void ageCommandedTune(IcomCivBackend& b, qint64 ms)
+    {
+        if (!b.m_scopeRecentTunes.empty()) {
+            b.m_scopeRecentTunes.back().atMs -= ms;
+        }
+    }
+    static bool edgeWritePending(const IcomCivBackend& b)
+    {
+        return b.m_scopeEdgeWriteTimer && b.m_scopeEdgeWriteTimer->isActive();
+    }
+    static qint64 holdRemainingMs(const IcomCivBackend& b)
+    {
+        return b.m_scopeEdgeHoldUntilMs - b.nowMs();
+    }
+    static void refuse(IcomCivBackend& b, const char* key) { b.handleScopeRefusal(key); }
+    static bool scopeModesOffered(const IcomCivBackend& b) { return b.scopeModesOffered(); }
+    static void scopeStartup(IcomCivBackend& b) { b.applyScopeStartup(); }
+    // A mode pick's grace window, open whatever the test clock reads.
+    static void holdScopeModeGraceOpen(IcomCivBackend& b)
+    {
+        b.m_scopeModeRequestedAtMs = b.nowMs() + 1;
+        b.publishZoomPlacement();
+    }
+    static void fixedView(IcomCivBackend& b) { b.m_scopeView = IcomCivBackend::ScopeView::Fixed; }
+    static bool tuning(const IcomCivBackend& b) { return b.m_tuning; }
+    static bool tuneTimerActive(const IcomCivBackend& b)
+    {
+        return b.m_tuneTimer && b.m_tuneTimer->isActive();
+    }
+    static int preTunePower(const IcomCivBackend& b) { return b.m_preTuneTxPowerPercent; }
+    static const TxCoordinator::Operation& tuneOperation(const IcomCivBackend& b)
+    {
+        return b.m_tuneOperation;
+    }
+    static void setMode(IcomCivBackend& b, CivMode mode, bool data = false)
+    {
+        b.m_mode = mode;
+        b.m_dataMode = data;
+    }
+    static void forgetIdentity(IcomCivBackend& b) { b.m_civReported = 0; b.m_civModelId = 0; }
+    static void publishControls(IcomCivBackend& b) { b.publishModelControls(); }
+    static std::uint64_t frequency(const IcomCivBackend& b) { return b.m_frequencyHz; }
+    // No frequency reported yet this session: the next echo is the first report.
+    static void awaitFirstReport(IcomCivBackend& b) { b.m_frequencyHz = 0; }
+    static int preampStep(const IcomCivBackend& b) { return b.m_preampStep; }
+    static void reassertPreamp(IcomCivBackend& b) { b.reassertPanPreampWireStep(b.m_preampStep); }
+    static void queuePendingRead(IcomCivBackend& b)
+    {
+        const std::vector<std::uint8_t> frame = cmdReadFrequency(0xA4);
+        b.queueRead(frame, b.semanticKey(frame), IcomCivScheduler::Priority::Maintenance);
+    }
+    static void queueMeterRead(IcomCivBackend& b)
+    {
+        const auto frame = cmdReadMeter(b.m_session->civAddress(), meter::kSMeter);
+        b.queueRead(frame, b.semanticKey(frame), IcomCivScheduler::Priority::ActiveMeter);
+    }
+    static void pumpNextSlot(IcomCivBackend& b)
+    {
+        b.pumpCiv(std::max<qint64>(b.nowMs(), b.m_civScheduler.stats().lastDispatchMs)
+                  + IcomCivScheduler::kSlotMs);
+    }
+    static void pumpConfirmation(IcomCivBackend& b)
+    {
+        b.pumpCiv(std::max<qint64>(b.nowMs(), b.m_civScheduler.stats().lastDispatchMs) + 100);
+    }
+    static void expireMainVfoEdit(IcomCivBackend& b)
+    {
+        if (b.m_pendingMainVfoEdit) { b.m_pendingMainVfoEdit->deadlineMs = b.nowMs(); }
+    }
+    static std::string inFlightKey(const IcomCivBackend& b)
+    {
+        return b.m_civScheduler.stats().inFlightKey;
+    }
+    static void cancelScheduler(IcomCivBackend& b)
+    {
+        b.terminateScheduler(IcomCivScheduler::TerminalOutcome::Cancelled,
+                             IcomCivBackend::SchedulerWaiterOutcome::Cancelled);
+    }
+    static void sessionConnected(IcomCivBackend& b) { b.onSessionConnected(QStringLiteral("IC-705")); }
+    static void audio(IcomCivBackend& b, const std::vector<float>& mono) { b.onAudio(mono); }
+    static void sendConnectReadBurst(IcomCivBackend& b) { b.sendConnectReadBurst(); }
+    static void seedScrubValue(IcomCivBackend& b, const char* id, int rfGainPercent)
+    {
+        b.m_rfGainPercent = rfGainPercent;
+        b.m_controlsValueKnown.insert(QString::fromLatin1(id));
+    }
+    static void markControlKnown(IcomCivBackend& b, const char* id)
+    {
+        b.m_controlsValueKnown.insert(QString::fromLatin1(id));
+    }
+    static void authenticateLease(IcomCivBackend& b)
+    {
+        b.m_session->m_authOk = true;
+        b.m_session->m_lastRenewalResult = QStringLiteral("accepted");
+    }
+};
+
+}  // namespace AetherSDR::icom
+
+namespace {
+
+int g_failures = 0;
+void check(bool ok, const char* what)
+{
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        ++g_failures;
+    }
+}
+
+using Access = IcomCivBackendTestAccess;
+
+CivFrame frame(std::uint8_t command, std::optional<std::uint8_t> sub,
+               std::vector<std::uint8_t> data)
+{
+    CivFrame f;
+    f.cmd = command;
+    f.hasSub = sub.has_value();
+    f.sub = sub.value_or(0);
+    f.data = std::move(data);
+    return f;
+}
+
+bool any(const std::vector<CivFrame>& frames, const std::function<bool(const CivFrame&)>& p)
+{
+    return std::any_of(frames.begin(), frames.end(), p);
+}
+
+std::vector<CivFrame> writes(const std::vector<CivFrame>& frames, std::uint8_t command,
+                             std::optional<std::uint8_t> sub)
+{
+    std::vector<CivFrame> out;
+    for (const CivFrame& f : frames) {
+        if (f.cmd == command && (!sub || (f.hasSub && f.sub == *sub)) && !f.data.empty()) {
+            out.push_back(f);
+        }
+    }
+    return out;
+}
+
+bool keysTransmitter(const CivFrame& f)
+{
+    return f.cmd == cmd::kControl && f.hasSub
+        && (f.sub == control::kPtt || f.sub == control::kTuner) && !f.data.empty()
+        && f.data.front() != 0x00;
+}
+
+std::optional<CivFrame> scopeSweep(std::uint64_t centreHz, std::uint64_t spanHz)
+{
+    std::vector<std::uint8_t> body{0x00, encodeBcdByte(1), encodeBcdByte(1), 0x00};
+    const auto centre = encodeFreq(centreHz);
+    const auto span = encodeFreq(spanHz);
+    body.insert(body.end(), centre.begin(), centre.end());
+    body.insert(body.end(), span.begin(), span.end());
+    body.push_back(0x00);
+    body.insert(body.end(), static_cast<std::size_t>(kScopePointsIc705), 0x20);
+    return parseFrame(buildFrameSub(0xA4, cmd::kScope, scope::kWaveData, body));
+}
+
+void testDisconnectRetiresSession()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    QPointer<IcomSession> retired = Access::session(backend);
+    backend.disconnectRadio();
+    check(!Access::session(backend), "disconnect releases the backend's session immediately");
+    check(!retired.isNull(), "the retiring session lives until Qt unwinds its callbacks");
+    Access::prepare(backend, "IC-705", 2);
+    QPointer<IcomSession> replacement = Access::session(backend);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    check(retired.isNull(), "the event loop disposes of the retired session");
+    check(replacement && replacement == Access::session(backend),
+          "retiring the old session preserves a subsequent connection");
+}
+
+// A frame from a previous session generation publishes nothing.
+void testStaleGenerationDropped()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705", 2);
+    QSignalSpy transmit(&backend, &IRadioBackend::transmitChanged);
+    QSignalSpy meter(&backend, &IRadioBackend::meterUpdate);
+    QSignalSpy spectrum(&backend, &IRadioBackend::spectrumFrameReady);
+
+    const CivFrame ptt = frame(cmd::kControl, control::kPtt, {0x01});
+    const CivFrame sMeter = frame(cmd::kMeter, meter::kSMeter, {0x01, 0x20});
+    const std::optional<CivFrame> sweep = scopeSweep(14'100'000, 100'000);
+    check(sweep.has_value(), "stale-generation scope fixture parses");
+
+    Access::expectPttConfirmation(backend, true);
+    Access::deliver(backend, ptt, 1);
+    Access::deliver(backend, sMeter, 1);
+    if (sweep) {
+        Access::deliver(backend, *sweep, 1);
+    }
+    check(transmit.isEmpty() && meter.isEmpty() && spectrum.isEmpty(),
+          "a previous generation's PTT, meter and scope frames publish nothing");
+
+    Access::deliver(backend, ptt, 2);
+    Access::deliver(backend, sMeter, 2);
+    if (sweep) {
+        Access::deliver(backend, *sweep, 2);
+    }
+    check(transmit.count() >= 1 && meter.count() == 1 && spectrum.count() == 1,
+          "the same frames on the current generation do publish");
+}
+
+// An isolated keyed SWR minimum is held at the backend seam.
+void testSwrMinimumHold()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    Access::expectPttConfirmation(backend, true);
+    Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+
+    QSignalSpy meterSpy(&backend, &IRadioBackend::meterUpdate);
+    CivFrame swr = frame(cmd::kMeter, meter::kSwr, {0x00, 0x80});
+    Access::deliver(backend, swr);
+    check(meterSpy.count() == 1, "a keyed IC-705 SWR reading publishes");
+    swr.data = {0x00, 0x00};
+    Access::deliver(backend, swr);
+    check(meterSpy.count() == 1, "an isolated keyed IC-705 SWR minimum is held");
+    swr.data = {0x00, 0x82};
+    Access::deliver(backend, swr);
+    check(meterSpy.count() == 2, "the next real SWR reading publishes");
+}
+
+// Both polled and unsolicited frequency replies drive the effective ladder.
+void testIc705PreampFrequencyRanges()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    QSignalSpy info(&backend, &IRadioBackend::panPreampInfoChanged);
+    QSignalSpy value(&backend, &IRadioBackend::panPreampChanged);
+    Access::publishControls(backend);
+    check(info.size() == 1 && info.last().at(1).toStringList().size() == 3,
+          "initial IC-705 controls use the authoritative HF frequency");
+    backend.setSliceFrequency(0, 144'300'000);
+    check(info.size() == 1 && Access::frequency(backend) == 14'100'000,
+          "tune intent alone cannot change the radio-authoritative ladder");
+    Access::deliver(backend, frame(cmd::kReadFreq, {}, encodeFreq(74'799'999)));
+    check(info.size() == 1, "same-ladder frequency read does not republish controls");
+    Access::forget(backend);
+    Access::deliver(backend, frame(cmd::kSetFreqTrx, {}, encodeFreq(74'800'000)));
+    check(info.size() == 2 && info.last().at(1).toStringList() == QStringList({"OFF", "P.AMP1"}),
+          "transceive frequency at the boundary publishes two preamp positions");
+    const auto crossed = Access::issued(backend);
+    check(any(crossed, [](const CivFrame& f) {
+        return f.cmd == cmd::kFunction && f.hasSub && f.sub == func::kPreamp && f.data.empty();
+    }), "ladder transition requests authoritative preamp readback");
+    check(writes(crossed, cmd::kFunction, func::kPreamp).empty() && value.isEmpty(),
+          "frequency crossing never writes or invents a preamp setting");
+    Access::deliver(backend, frame(cmd::kFunction, func::kPreamp, {1}));
+    check(value.size() == 1 && value.last().at(1).toInt() == 1,
+          "preamp confirmation adopts the radio's stage");
+    Access::forget(backend);
+    backend.setPanPreamp(QStringLiteral("0"), 2);
+    const auto bounded = writes(Access::issued(backend), cmd::kFunction, func::kPreamp);
+    check(bounded.size() == 1 && bounded.front().data == std::vector<std::uint8_t>{1},
+          "stale out-of-range intent cannot send P.AMP2 at the boundary");
+    Access::forget(backend);
+    backend.setPanPreamp(QStringLiteral("0"), 0);
+    const auto off = writes(Access::issued(backend), cmd::kFunction, func::kPreamp);
+    check(off.size() == 1 && off.front().data == std::vector<std::uint8_t>{0},
+          "OFF remains writable from P.AMP1 on the restricted ladder");
+    Access::deliver(backend, frame(cmd::kReadFreq, {}, encodeFreq(442'000'000)));
+    check(info.size() == 2, "VHF to UHF preserves the same two-position ladder");
+    Access::forget(backend);
+    Access::deliver(backend, frame(cmd::kReadFreq, {}, encodeFreq(50'000'000)));
+    check(info.size() == 3 && info.last().at(1).toStringList().size() == 3,
+          "polled frequency returning to 6 m restores P.AMP2");
+    check(writes(Access::issued(backend), cmd::kFunction, func::kPreamp).empty(),
+          "return to HF also leaves the setting to the radio");
+    Access::forget(backend);
+    backend.setPanPreamp(QStringLiteral("0"), 2);
+    const auto full = writes(Access::issued(backend), cmd::kFunction, func::kPreamp);
+    check(full.size() == 1 && full.front().data == std::vector<std::uint8_t>{2},
+          "P.AMP2 remains writable in the lower receive range");
+    Access::forgetIdentity(backend);
+    Access::sessionConnected(backend);
+    check(Access::frequency(backend) == 0, "new session discards the previous receive frequency");
+    Access::deliver(backend, frame(cmd::kReadId, 0, {0xA4}));
+    check(info.last().at(1).toStringList() == QStringList({"OFF", "P.AMP1"}),
+          "identified IC-705 with unknown frequency publishes only shared stages");
+    Access::forget(backend);
+    backend.setPanPreamp(QStringLiteral("0"), 2);
+    const auto unknown = writes(Access::issued(backend), cmd::kFunction, func::kPreamp);
+    check(unknown.size() == 1 && unknown.front().data == std::vector<std::uint8_t>{1},
+          "unknown frequency cannot authorize P.AMP2 at the backend entry");
+}
+
+void testRangePreampReadPrecedesQueuedMeters()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    Access::queuePendingRead(backend);
+    Access::pumpNextSlot(backend);
+    Access::queueMeterRead(backend);
+    // The unsolicited band change arrives while a frequency poll is in flight.
+    Access::deliver(backend, frame(cmd::kSetFreqTrx, {}, encodeFreq(144'300'000)));
+    Access::deliver(backend, frame(cmd::kReadFreq, {}, encodeFreq(144'300'000)));
+    Access::pumpNextSlot(backend);
+    check(Access::inFlightKey(backend) == "civ.22.2",
+          "range-change preamp confirmation precedes a queued active meter read");
+    Access::deliver(backend, frame(cmd::kFunction, func::kPreamp, {1}));
+    Access::pumpNextSlot(backend);
+    check(Access::inFlightKey(backend) == "civ.21.2",
+          "active meter polling resumes after the range-change confirmation");
+    Access::deliver(backend, frame(cmd::kMeter, meter::kSMeter, {0x01, 0x20}));
+    Access::pumpNextSlot(backend);
+    check(Access::inFlightKey(backend) == "civ.17",
+          "ATT still reconciles on VHF after the visible meter");
+}
+
+void testReconnectSMeterWaitsForFrequency()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    Access::sessionConnected(backend);
+    QSignalSpy meterSpy(&backend, &IRadioBackend::meterUpdate);
+    const CivFrame s9 = frame(cmd::kMeter, meter::kSMeter, {0x01, 0x20});
+    Access::deliver(backend, s9);
+    check(meterSpy.isEmpty(), "unknown receive frequency cannot publish an assumed HF S-meter value");
+    meterSpy.clear();
+    Access::deliver(backend, frame(cmd::kMeter, meter::kVd, {0x01, 0x20}));
+    check(meterSpy.size() == 1 && meterSpy.last().at(0).toString() == "RAD:+13.8A",
+          "frequency-independent meter telemetry remains available during reconnect");
+    meterSpy.clear();
+    Access::deliver(backend, frame(cmd::kReadFreq, {}, encodeFreq(144'300'000)));
+    Access::deliver(backend, s9);
+    check(meterSpy.size() == 1 && std::abs(meterSpy.last().at(1).toDouble() + 93.0) < 0.01,
+          "the first S9 sample after VHF frequency readback uses -93 dBm");
+    Access::deliver(backend, frame(cmd::kSetFreqTrx, {}, encodeFreq(14'100'000)));
+    Access::deliver(backend, s9);
+    check(meterSpy.size() == 2 && std::abs(meterSpy.last().at(1).toDouble() + 73.0) < 0.01,
+          "confirmed HF frequency restores the -73 dBm S9 reference");
+}
+
+// IC-9700 preamp wire state 02 is mirrored; operator intent stays bounded.
+void testIc9700PreampWireState()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-9700");
+    Access::deliver(backend, frame(cmd::kFunction, func::kPreamp, {0x02}));
+    check(Access::preampStep(backend) == 2, "IC-9700 preamp wire state 02 is mirrored");
+    Access::forget(backend);
+    Access::reassertPreamp(backend);
+    const auto reasserted = writes(Access::issued(backend), cmd::kFunction, func::kPreamp);
+    check(reasserted.size() == 1 && reasserted.front().data.front() == 0x02,
+          "the diagnostic reassert writes the radio-adopted 02 unchanged");
+    backend.setPanPreamp(QStringLiteral("0"), 2);
+    check(Access::preampStep(backend) == 1,
+          "operator intent is bounded to the IC-9700's OFF/P.AMP ladder");
+}
+
+// Scheduler waiters are cancelled with their owner and survive re-entry.
+void testWaiterLifetime(QCoreApplication& app)
+{
+    {
+        auto backend = std::make_unique<IcomCivBackend>();
+        Access::prepare(*backend, "IC-705");
+        Access::queuePendingRead(*backend);
+        QVariantMap terminal;
+        QObject::connect(backend.get(), &IRadioBackend::extensionResult, &app,
+                         [&](quint64 id, const QVariant& result) {
+                             if (id == 0xD357) {
+                                 terminal = result.toMap();
+                             }
+                         });
+        backend->invokeExtension(QStringLiteral("icom"), QStringLiteral("civ.scheduler.wait-idle"),
+                                 0xD357, QVariantMap{{QStringLiteral("timeoutMs"), 10000}});
+        check(terminal.isEmpty(), "a waiter on a busy scheduler stays pending");
+        backend.reset();
+        check(terminal.value(QStringLiteral("outcome")).toString() == QLatin1String("cancelled")
+                  && terminal.value(QStringLiteral("cancelled")).toBool(),
+              "backend destruction cancels a pending scheduler waiter");
+    }
+    {
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-705");
+        Access::queuePendingRead(backend);
+        QVariantMap first;
+        QVariantMap reentrant;
+        QObject::connect(&backend, &IRadioBackend::extensionResult, &app,
+                         [&](quint64 id, const QVariant& result) {
+                             if (id == 0x5119) {
+                                 first = result.toMap();
+                                 backend.invokeExtension(
+                                     QStringLiteral("icom"),
+                                     QStringLiteral("civ.scheduler.wait-idle"), 0x5120,
+                                     QVariantMap{{QStringLiteral("timeoutMs"), 10000}});
+                             } else if (id == 0x5120) {
+                                 reentrant = result.toMap();
+                             }
+                         });
+        backend.invokeExtension(QStringLiteral("icom"), QStringLiteral("civ.scheduler.wait-idle"),
+                                0x5119, QVariantMap{{QStringLiteral("timeoutMs"), 10000}});
+        Access::cancelScheduler(backend);
+        check(first.value(QStringLiteral("outcome")).toString() == QLatin1String("cancelled"),
+              "scheduler termination reports the original waiter as cancelled");
+        check(reentrant.value(QStringLiteral("outcome")).toString() == QLatin1String("completed"),
+              "a waiter registered re-entrantly after the reset is not erased");
+    }
+}
+
+// Capability flags and the profile.show GPS keys follow the model.
+void testCapabilityFlags()
+{
+    IcomCivBackend ic705;
+    Access::prepare(ic705, "IC-705");
+    const RadioCapabilities caps = ic705.capabilities();
+    check(caps.hasGpsLocation && caps.hasGpsTimeConfiguration,
+          "IC-705 advertises GPS position and clock configuration");
+    check(!caps.hasGpsSatelliteTelemetry && !caps.hasGpsFrequencyReference,
+          "IC-705 does not claim satellite telemetry or a GPS frequency reference");
+    check(caps.hasRadioPttReadback,
+          "Icom declares hasRadioPttReadback: setKeying() is intent, 1C 00 is state");
+
+    QSignalSpy result(&ic705, &IRadioBackend::extensionResult);
+    ic705.invokeExtension(QStringLiteral("icom"), QStringLiteral("profile.show"), 9001, {});
+    check(result.count() == 1, "profile.show answers synchronously");
+    if (result.count() == 1) {
+        const QVariantMap profile = result.first().at(1).toMap();
+        const QVariantMap gps = profile.value(QStringLiteral("gps")).toMap();
+        check(profile.value(QStringLiteral("model")).toString() == QLatin1String("IC-705"),
+              "profile.show names the active model");
+        check(gps.value(QStringLiteral("ntpEnabledSetItem")).toInt() == 167
+                  && gps.value(QStringLiteral("ntpServerSetItem")).toInt() == 168
+                  && gps.value(QStringLiteral("timeCorrectSetItem")).toInt() == 169
+                  && gps.value(QStringLiteral("ntpAccess")).toBool(),
+              "profile.show carries the IC-705 GPS/NTP SET items and NTP access");
+    }
+
+    IcomCivBackend mk2;
+    Access::prepare(mk2, "IC-7300MK2");
+    const RadioCapabilities mk2Caps = mk2.capabilities();
+    check(!mk2Caps.hasGpsLocation && !mk2Caps.hasGpsTimeConfiguration,
+          "a model without GPS advertises neither GPS capability");
+    check(mk2Caps.hasRadioPttReadback, "PTT readback is family-wide, not IC-705 only");
+    QSignalSpy mk2Result(&mk2, &IRadioBackend::extensionResult);
+    mk2.invokeExtension(QStringLiteral("icom"), QStringLiteral("profile.show"), 9002, {});
+    check(mk2Result.count() == 1
+              && !mk2Result.first().at(1).toMap().contains(QStringLiteral("gps")),
+          "profile.show has no GPS block for a model without GPS");
+}
+
+// Client transverters are declared only for a model that shows one receiver
+// (#6472, #7660): the IC-9700 has two receivers without a dual-receiver profile.
+void testClientTransverterQualification()
+{
+    for (const char* model : {"IC-705", "IC-7300", "IC-7300MK2", "IC-905", "IC-7110"}) {
+        IcomCivBackend backend;
+        Access::prepare(backend, model);
+        check(backend.capabilities().clientTransverters.has_value(),
+              (QByteArray(model) + " declares client transverters").constData());
+    }
+    for (const char* model : {"IC-9700", "IC-7610", "IC-7760", "IC-7851"}) {
+        IcomCivBackend backend;
+        Access::prepare(backend, model);
+        check(!backend.capabilities().clientTransverters.has_value(),
+              (QByteArray(model) + " does not declare client transverters").constData());
+    }
+}
+
+// TUNE borrows the drive register and every unkey path puts it back.
+void testTuneDriveRestore()
+{
+    const int tuneRaw = percentToLevelRaw(10);
+    const auto powerWrites = [](const std::vector<CivFrame>& frames) {
+        std::vector<int> out;
+        for (const CivFrame& f : writes(frames, cmd::kLevel, level::kRfPower)) {
+            if (const auto raw = decodeLevel(f.data)) {
+                out.push_back(*raw);
+            }
+        }
+        return out;
+    };
+    for (const int path : {0, 1, 2}) {
+        TxTestAuthority authority;
+        IcomCivBackend backend;
+        backend.setTransmitContext(authority.context);
+        Access::prepare(backend, "IC-705");
+        backend.setTxPower(37);
+        Access::settle(backend);
+        Access::forget(backend);
+
+        backend.setTune(true, 10, authority.operation);
+        const auto keyed = Access::issued(backend);
+        check(powerWrites(keyed) == std::vector<int>{tuneRaw},
+              "TUNE applies exactly the requested 10% drive");
+        check(any(keyed, keysTransmitter), "TUNE keys the transmitter");
+        check(Access::tuning(backend) && Access::tuneTimerActive(backend),
+              "TUNE owns its tone producer while keyed");
+        Access::settle(backend);
+        Access::forget(backend);
+
+        if (path == 0) {
+            backend.setTune(false, 10, authority.operation);
+        } else if (path == 1) {
+            backend.setKeying(false, authority.operation);
+        } else {
+            Access::expectPttConfirmation(backend, true);
+            Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+            Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x00}));
+        }
+        const auto released = Access::issued(backend);
+        check(powerWrites(released) == std::vector<int>{percentToLevelRaw(37)},
+              path == 0 ? "TUNE release restores the operator's 37% drive"
+              : path == 1 ? "a direct unkey during TUNE restores the 37% drive"
+                          : "a radio-reported unkey during TUNE restores the 37% drive");
+        check(!Access::tuning(backend) && !Access::tuneTimerActive(backend)
+                  && Access::preTunePower(backend) == -1,
+              "every unkey path ends TUNE ownership and clears the borrowed drive");
+    }
+}
+
+QStringList g_txWarnings;
+QtMessageHandler g_txPrevious = nullptr;
+void captureTxWarning(QtMsgType type, const QMessageLogContext& ctx, const QString& msg)
+{
+    if (type == QtWarningMsg && ctx.category && std::strcmp(ctx.category, "aether.icom.tx") == 0) {
+        g_txWarnings << msg;
+        return;
+    }
+    if (g_txPrevious) {
+        g_txPrevious(type, ctx, msg);
+    }
+}
+
+// TUNE power applies live to the carrier, and RF power set during TUNE is what
+// the unkey restores, not a write over the tune drive.
+void testTunePowerAppliesLive()
+{
+    const auto powerWrites = [](const std::vector<CivFrame>& frames) {
+        std::vector<int> out;
+        for (const CivFrame& f : writes(frames, cmd::kLevel, level::kRfPower)) {
+            if (const auto raw = decodeLevel(f.data)) {
+                out.push_back(*raw);
+            }
+        }
+        return out;
+    };
+    TxTestAuthority authority;
+    IcomCivBackend backend;
+    backend.setTransmitContext(authority.context);
+    Access::prepare(backend, "IC-705");
+    const RadioCapabilities caps = backend.capabilities();
+    check(caps.transmitDriveControl && caps.transmitDriveControl->tunePowerAppliesLive,
+          "Icom declares tune power live");
+    backend.setTxPower(37);
+    Access::settle(backend);
+    Access::forget(backend);
+    {
+        QSignalSpy transmit(&backend, &IRadioBackend::transmitChanged);
+        const auto raw = encodeLevel(percentToLevelRaw(37));
+        Access::deliver(backend, frame(cmd::kLevel, level::kRfPower, {raw[0], raw[1]}));
+        check(transmit.count() == 1 && transmit.first().at(0).value<TransmitDelta>().rfPower,
+              "premise: an RF power readback outside TUNE is published");
+    }
+
+    backend.setTunePower(20);
+    check(powerWrites(Access::issued(backend)).empty(),
+          "tune power while not tuning writes nothing");
+
+    backend.setTune(true, 10, authority.operation);
+    Access::settle(backend);
+    Access::forget(backend);
+    // The radio reads the tune drive back as RF power while TUNE is up.
+    const auto publishesRfPower = [&backend](int percent) {
+        QSignalSpy transmit(&backend, &IRadioBackend::transmitChanged);
+        const auto raw = encodeLevel(percentToLevelRaw(percent));
+        Access::deliver(backend, frame(cmd::kLevel, level::kRfPower, {raw[0], raw[1]}));
+        bool published = false;
+        for (const QList<QVariant>& args : transmit) {
+            published |= args.at(0).value<TransmitDelta>().rfPower.has_value();
+        }
+        return published;
+    };
+    check(!publishesRfPower(10),
+          "the tune drive read back during TUNE is not published as the RF power");
+    backend.setTunePower(25);
+    const auto live = Access::issued(backend);
+    check(powerWrites(live) == std::vector<int>{percentToLevelRaw(25)},
+          "tune power while tuning writes the 25% tune drive");
+    check(!any(live, keysTransmitter) && Access::tuning(backend),
+          "a live tune power change neither re-keys nor ends TUNE");
+    Access::settle(backend);
+    Access::forget(backend);
+
+    backend.setTxPower(50);
+    check(powerWrites(Access::issued(backend)).empty() && Access::preTunePower(backend) == 50,
+          "RF power during TUNE is held for the unkey, not written over the tune drive");
+    backend.setTune(true, 15, authority.operation);
+    check(powerWrites(Access::issued(backend)) == std::vector<int>{percentToLevelRaw(15)}
+              && Access::preTunePower(backend) == 50,
+          "TUNE re-requested while tuning moves the tune drive, not the RF power held");
+    Access::settle(backend);
+    Access::forget(backend);
+
+    const ControlSpec* txPower = nullptr;
+    for (const ControlSpec& spec : controlSpecs()) {
+        if (spec.id == "tx.power") {
+            txPower = &spec;
+        }
+    }
+    check(txPower != nullptr, "the registry has a tx.power row");
+    if (txPower) {
+        Access::markControlKnown(backend, "tx.power");
+        check(backend.scrubDrive(*txPower)
+                  && powerWrites(Access::issued(backend)) == std::vector<int>{percentToLevelRaw(15)}
+                  && Access::preTunePower(backend) == 50,
+              "a tx.power scrub during TUNE re-asserts the live drive and keeps the RF power held");
+        Access::settle(backend);
+        Access::forget(backend);
+    }
+
+    check(Access::tuneOperation(backend).permitsCleanup(),
+          "premise: the TUNE operation is held while tuning");
+    backend.setTune(false, 15, authority.operation);
+    check(powerWrites(Access::issued(backend)) == std::vector<int>{percentToLevelRaw(50)},
+          "TUNE release restores the RF power set during TUNE (50%)");
+    check(!Access::tuneOperation(backend).permitsCleanup(),
+          "TUNE release drops the TUNE operation");
+    Access::settle(backend);
+    Access::forget(backend);
+    backend.setTunePower(30);
+    check(powerWrites(Access::issued(backend)).empty(),
+          "tune power after TUNE is released writes nothing");
+
+    {
+        // A TUNE whose admission was revoked takes no drive change.
+        TxTestAuthority revoked;
+        IcomCivBackend stopped;
+        stopped.setTransmitContext(revoked.context);
+        Access::prepare(stopped, "IC-705");
+        stopped.setTune(true, 10, revoked.operation);
+        Access::settle(stopped);
+        Access::forget(stopped);
+        check(Access::tuning(stopped), "premise: TUNE keyed under the revocable operation");
+        revoked.coordinator.emergencyStop();
+        stopped.setTunePower(60);
+        check(powerWrites(Access::issued(stopped)).empty(),
+              "tune power after the TUNE operation was stopped writes nothing");
+    }
+    {
+        // The carrier's operation still stands but this backend's transmit
+        // context has lapsed: refused like setTune(true), and logged.
+        TxTestAuthority keyedBy;
+        TxTestAuthority lapsed;
+        IcomCivBackend contextGone;
+        contextGone.setTransmitContext(keyedBy.context);
+        Access::prepare(contextGone, "IC-705");
+        contextGone.setTune(true, 10, keyedBy.operation);
+        Access::settle(contextGone);
+        Access::forget(contextGone);
+        check(Access::tuning(contextGone), "premise: TUNE keyed");
+        lapsed.coordinator.emergencyStop();
+        contextGone.setTransmitContext(lapsed.context);
+        g_txWarnings.clear();
+        g_txPrevious = qInstallMessageHandler(captureTxWarning);
+        contextGone.setTunePower(60);
+        qInstallMessageHandler(g_txPrevious);
+        check(powerWrites(Access::issued(contextGone)).empty(),
+              "tune power with the transmit context lapsed writes nothing");
+        check(g_txWarnings.size() == 1 && g_txWarnings.first().contains(QLatin1String("not applied")),
+              "a refused tune power is logged");
+    }
+}
+
+// WFM receives only: no key and no TUNE, but an unkey still goes out.
+void testWfmRefusesTransmit()
+{
+    TxTestAuthority authority;
+    IcomCivBackend backend;
+    backend.setTransmitContext(authority.context);
+    Access::prepare(backend, "IC-705");
+    check(backend.capabilities().receiveOnlyModes == QStringList{QStringLiteral("WFM")},
+          "IC-705 declares WFM as its receive-only mode");
+    Access::setMode(backend, CivMode::Wfm);
+    Access::forget(backend);
+    backend.setKeying(true, authority.operation);
+    backend.setTune(true, 10, authority.operation);
+    const auto refused = Access::issued(backend);
+    check(!any(refused, keysTransmitter), "no PTT frame is sent in WFM");
+    check(writes(refused, cmd::kLevel, level::kRfPower).empty() && !Access::tuning(backend),
+          "TUNE in WFM borrows no drive and starts no tone");
+    backend.setKeying(false, authority.operation);
+    check(any(Access::issued(backend), [](const CivFrame& f) {
+              return f.cmd == cmd::kControl && f.hasSub && f.sub == control::kPtt
+                  && f.data == std::vector<std::uint8_t>{0x00};
+          }),
+          "the receive-only gate never swallows an unkey");
+}
+
+// PC Audio writes DATA OFF MOD only on a click, and OFF restores USB.
+void testPcAudioRestoresUsb()
+{
+    const auto writesTo = [](const std::vector<CivFrame>& frames, int item) {
+        std::vector<int> values;
+        for (const CivFrame& f : frames) {
+            if (f.cmd == cmd::kSetting && f.hasSub && f.sub == settingSub::kMenu
+                && f.data.size() == 3
+                && decodeBcdByte(f.data[0]) * 100 + decodeBcdByte(f.data[1]) == item) {
+                values.push_back(f.data[2]);
+            }
+        }
+        return values;
+    };
+    const auto dataOffReadback = [](std::uint8_t value) {
+        return frame(cmd::kSetting, settingSub::kMenu,
+                     {encodeBcdByte(1), encodeBcdByte(18), value});
+    };
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    Access::deliver(backend, dataOffReadback(0x01));  // the operator's USB
+    Access::sendConnectReadBurst(backend);
+    backend.invokeExtension(QStringLiteral("icom"), QStringLiteral("audio.pc.state"), 0, true);
+    check(writesTo(Access::issued(backend), 118).empty(),
+          "connect and the PC Audio state publication write nothing to DATA OFF MOD");
+
+    Access::forget(backend);
+    backend.invokeExtension(QStringLiteral("icom"), QStringLiteral("audio.pc"), 0, true);
+    check(writesTo(Access::issued(backend), 118) == std::vector<int>{0x03},
+          "a PC Audio click selects WLAN (03)");
+    Access::deliver(backend, dataOffReadback(0x03));
+
+    Access::forget(backend);
+    backend.invokeExtension(QStringLiteral("icom"), QStringLiteral("audio.pc"), 0, false);
+    const auto off = Access::issued(backend);
+    check(writesTo(off, 118) == std::vector<int>{0x01},
+          "PC Audio OFF restores the operator's USB (01), not a hardcoded MIC");
+    check(writesTo(off, 119).empty(), "PC Audio never writes DATA MOD");
+}
+
+// Mode, DATA and slot travel together in one 26 00 write.
+void testCompoundModeWrite()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    backend.setSliceMode(0, QStringLiteral("DIGU"));
+    const auto digu = Access::issued(backend);
+    const auto vfo = writes(digu, cmd::kVfoMode, vfoMode::kSelected);
+    check(vfo.size() == 1 && vfo.front().data.size() == 3
+              && vfo.front().data[0] == static_cast<std::uint8_t>(CivMode::Usb)
+              && vfo.front().data[1] == 0x01 && vfo.front().data[2] >= 1
+              && vfo.front().data[2] <= 3,
+          "DIGU is one 26 00 write carrying USB, DATA ON and the slot");
+    check(writes(digu, cmd::kSetMode, std::nullopt).empty(),
+          "no bare 06 goes out beside it, which would clear DATA");
+    check(any(digu, [](const CivFrame& f) {
+              return f.cmd == cmd::kVfoMode && f.hasSub && f.sub == vfoMode::kSelected
+                  && f.data.empty();
+          }),
+          "the compound write is confirmed by a 26 00 read");
+
+    Access::forget(backend);
+    backend.setSliceMode(0, QStringLiteral("USB"));
+    const auto usb = writes(Access::issued(backend), cmd::kVfoMode, vfoMode::kSelected);
+    check(usb.size() == 1 && usb.front().data.size() == 3 && usb.front().data[1] == 0x00,
+          "plain USB clears DATA in the same compound write");
+}
+
+// A drag is one IF width plus a matched PBT pair, never a slot change.
+void testPassbandDecomposition()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    QSignalSpy slice(&backend, &IRadioBackend::sliceChanged);
+    backend.setSliceFilter(0, 600, 2600);
+    const auto sent = Access::issued(backend);
+    const auto width = writes(sent, cmd::kSetting, settingSub::kFilterWidth);
+    const auto inner = writes(sent, cmd::kLevel, level::kPbtInner);
+    const auto outer = writes(sent, cmd::kLevel, level::kPbtOuter);
+    check(width.size() == 1, "a drawn passband writes the IF width (1A 03) once");
+    check(inner.size() == 1 && outer.size() == 1 && inner.front().data == outer.front().data,
+          "and moves BOTH Twin PBTs to the same code, which slides without narrowing");
+    const int expected = pbtCodeForShiftHz(1600 - passbandCentreHz("USB", 2000), 2000);
+    check(!inner.empty() && decodeLevel(inner.front().data).value_or(-1) == expected
+              && expected != kPbtCentreCode,
+          "the PBT code is the shift from the mode's own filter centre");
+    check(writes(sent, cmd::kVfoMode, std::nullopt).empty()
+              && writes(sent, cmd::kSetMode, std::nullopt).empty(),
+          "a drag never changes the filter slot or the mode");
+    bool published = false;
+    for (const QList<QVariant>& args : slice) {
+        const SliceDelta d = qvariant_cast<SliceDelta>(args.at(1));
+        if (d.filterLow && d.filterHigh) {
+            // PBT steps quantise the shift; the width is exact.
+            published = *d.filterHigh - *d.filterLow == 2000
+                && std::abs(*d.filterLow - 600) < 50;
+        }
+    }
+    check(published, "the published passband is the drawn 2.0 kHz, within one PBT step of 600..2600");
+}
+
+// Pan intents: zoom never retunes, a drag does, the dead zone does not,
+// and zoom-out steps to the next span.
+void testPanIntents()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    const auto sweep = scopeSweep(14'100'000, 100'000);
+    check(sweep.has_value(), "pan fixture sweep parses");
+    if (!sweep) {
+        return;
+    }
+    Access::deliver(backend, *sweep);
+    const auto retunes = [](const std::vector<CivFrame>& frames) {
+        return any(frames, [](const CivFrame& f) {
+            return (f.cmd == cmd::kSetFreq || f.cmd == cmd::kSetFreqTrx) && !f.data.empty();
+        });
+    };
+
+    Access::forget(backend);
+    QSignalSpy pan(&backend, &IRadioBackend::panCenterBandwidthChanged);
+    backend.setPanCenter(QStringLiteral("0"), 14'050'000.0, IRadioBackend::PanCenterIntent::Range);
+    QCoreApplication::processEvents();
+    check(!retunes(Access::issued(backend)), "a zoom's pan-centre sends no frequency command");
+    check(pan.count() == 1 && std::fabs(pan.first().at(1).toDouble() - 14.1) < 1e-9,
+          "and the radio's real centre is re-asserted");
+
+    Access::forget(backend);
+    backend.setPanCenter(QStringLiteral("0"), 14'100'200.0, IRadioBackend::PanCenterIntent::Drag);
+    check(!retunes(Access::issued(backend)), "a drag inside the dead zone does not retune");
+
+    Access::forget(backend);
+    pan.clear();
+    backend.setPanCenter(QStringLiteral("0"), 14'050'000.0, IRadioBackend::PanCenterIntent::Drag);
+    QCoreApplication::processEvents();
+    const auto dragged = writes(Access::issued(backend), cmd::kSetFreq, std::nullopt);
+    check(dragged.size() == 1 && decodeFreq(dragged.front().data).value_or(0) == 14'050'000,
+          "a drag outside the dead zone retunes to the dragged centre");
+    check(pan.isEmpty(), "and does not snap the view back");
+
+    Access::forget(backend);
+    backend.setPanBandwidth(QStringLiteral("0"), 300'000.0);
+    const auto span = writes(Access::issued(backend), cmd::kScope, scope::kSpan);
+    check(span.size() == 1 && span.front().data.front() == 0x00
+              && decodeFreq(std::span<const std::uint8_t>(span.front().data).subspan(1))
+                     .value_or(0) == 250'000,
+          "zoom-out from 100 kHz steps to the next span (250 kHz), not back");
+}
+
+std::optional<CivFrame> scopeEdgeSweep(std::uint64_t lowerHz, std::uint64_t upperHz,
+                                       std::uint8_t civAddress = 0xB6, std::uint8_t mode = 0x03,
+                                       std::uint8_t selector = 0x00)
+{
+    std::vector<std::uint8_t> body{selector, encodeBcdByte(1), encodeBcdByte(1), mode};
+    const auto lower = encodeFreq(lowerHz);
+    const auto upper = encodeFreq(upperHz);
+    body.insert(body.end(), lower.begin(), lower.end());
+    body.insert(body.end(), upper.begin(), upper.end());
+    body.push_back(0x00);
+    body.insert(body.end(), static_cast<std::size_t>(kScopePointsIc705), 0x20);
+    return parseFrame(buildFrameSub(civAddress, cmd::kScope, scope::kWaveData, body));
+}
+
+CivFrame frequencyEcho(std::uint64_t hz)
+{
+    const auto bytes = encodeFreq(hz);
+    return frame(cmd::kReadFreq, std::nullopt, std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+}
+
+struct EdgeWrite {
+    int range = 0;
+    int slot = 0;
+    std::uint64_t lowerHz = 0;
+    std::uint64_t upperHz = 0;
+};
+
+// 27 16 selects (two bytes: selector + slot); the one-byte selector read is not one.
+std::vector<CivFrame> slotSelects(const std::vector<CivFrame>& frames)
+{
+    std::vector<CivFrame> out;
+    for (const CivFrame& f : writes(frames, cmd::kScope, scope::kEdgeNumber)) {
+        if (f.data.size() == 2) {
+            out.push_back(f);
+        }
+    }
+    return out;
+}
+
+std::vector<EdgeWrite> edgeWrites(const std::vector<CivFrame>& frames)
+{
+    std::vector<EdgeWrite> out;
+    for (const CivFrame& f : writes(frames, cmd::kScope, scope::kFixedEdge)) {
+        if (f.data.size() < 2 + 2 * kFreqBytes) {
+            continue;
+        }
+        const std::span<const std::uint8_t> d(f.data);
+        out.push_back({decodeBcdByte(d[0]), decodeBcdByte(d[1]),
+                       decodeFreq(d.subspan(2, kFreqBytes)).value_or(0),
+                       decodeFreq(d.subspan(2 + kFreqBytes, kFreqBytes)).value_or(0)});
+    }
+    return out;
+}
+
+// SCROLL-F (#6168): the window is free. A drag scrolls without retuning and
+// stops short of losing the VFO; a reveal lands in the range of the tune it
+// reveals, even when it arrives first; a zoom is one write.
+void testScrollFPanIntents()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    const auto sweep = scopeEdgeSweep(14'000'000, 14'100'000);
+    check(sweep.has_value(), "SCROLL-F fixture sweep parses");
+    if (!sweep) {
+        return;
+    }
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, *sweep);
+    const auto retunes = [](const std::vector<CivFrame>& frames) {
+        return any(frames, [](const CivFrame& f) {
+            return (f.cmd == cmd::kSetFreq || f.cmd == cmd::kSetFreqTrx) && !f.data.empty();
+        });
+    };
+
+    Access::forget(backend);
+    backend.setPanCenter(QStringLiteral("0"), 14'030'000.0, IRadioBackend::PanCenterIntent::Drag);
+    Access::settleScope(backend);
+    auto edges = edgeWrites(Access::issued(backend));
+    check(Access::holdRemainingMs(backend) <= 1000,
+          "the hold runs one second from the write reaching the wire, not the queued bound");
+    check(!retunes(Access::issued(backend)), "a SCROLL-F drag does not retune");
+    check(edges.size() == 1 && edges.front().range == 6 && edges.front().slot == 4
+              && edges.front().lowerHz == 13'980'000 && edges.front().upperHz == 14'080'000,
+          "it writes the dragged window to slot 4 of range 06");
+
+    Access::forget(backend);
+    QSignalSpy pan(&backend, &IRadioBackend::panCenterBandwidthChanged);
+    backend.setPanCenter(QStringLiteral("0"), 13'900'000.0, IRadioBackend::PanCenterIntent::Drag);
+    Access::settleScope(backend);
+    edges = edgeWrites(Access::issued(backend));
+    check(edges.size() == 1 && edges.front().upperHz == 14'052'000,
+          "a drag that would lose the VFO stops with it 2 kHz inside the edge");
+    check(!pan.isEmpty(), "and the view is told where it stopped");
+
+    // Memory recall order: the reveal arrives before the tune it reveals.
+    Access::forget(backend);
+    backend.setPanCenter(QStringLiteral("0"), 400'900.0, IRadioBackend::PanCenterIntent::Range);
+    backend.setSliceFrequency(0, 400'900.0);
+    Access::settleScope(backend);
+    edges = edgeWrites(Access::issued(backend));
+    check(edges.size() == 1 && edges.front().range == 1
+              && edges.front().lowerHz == 351'000 && edges.front().upperHz == 451'000,
+          "a reveal before its tune is centred in the tune's range, not the old band's");
+
+    // A zoom's centre and width travel as one write.
+    Access::deliver(backend, frequencyEcho(400'900));
+    Access::deliver(backend, *scopeEdgeSweep(351'000, 451'000));
+    Access::forget(backend);
+    pan.clear();
+    backend.setPanCenter(QStringLiteral("0"), 400'000.0, IRadioBackend::PanCenterIntent::Range);
+    backend.setPanBandwidth(QStringLiteral("0"), 50'000.0);
+    check(!pan.isEmpty() && std::fabs(pan.first().at(2).toDouble() - 0.05) < 1e-9,
+          "a zoom announces its new width at once");
+    Access::settleScope(backend);
+    edges = edgeWrites(Access::issued(backend));
+    check(edges.size() == 1 && edges.front().upperHz - edges.front().lowerHz == 50'000,
+          "a zoom costs one edge write, at the new width");
+}
+
+// Gestures inside the 200 ms throttle coalesce into one write of the latest window.
+void testScrollFEdgeWriteThrottle()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000));
+
+    Access::forget(backend);
+    Access::armThrottle(backend);
+    backend.setPanCenter(QStringLiteral("0"), 14'040'000.0, IRadioBackend::PanCenterIntent::Drag);
+    backend.setPanCenter(QStringLiteral("0"), 14'035'000.0, IRadioBackend::PanCenterIntent::Drag);
+    QCoreApplication::processEvents();
+    check(Access::edgeWritePending(backend) && edgeWrites(Access::issued(backend)).empty(),
+          "drags inside the throttle wait for it");
+    Access::settleScope(backend);
+    const auto edges = edgeWrites(Access::issued(backend));
+    check(edges.size() == 1 && edges.front().lowerHz == 13'985'000,
+          "and then cost one write, of the latest window");
+}
+
+// Entering a new edge range re-selects slot 4: the radio remembers a slot per band.
+void testScrollFReselectsSlotOnRangeChange()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000));
+    Access::forget(backend);
+    Access::deliver(backend, frequencyEcho(7'074'000));
+    const auto slotWrites = writes(Access::issued(backend), cmd::kScope, scope::kEdgeNumber);
+    check(any(slotWrites, [](const CivFrame& f) {
+              return f.data.size() == 2 && f.data[0] == 0x00 && f.data[1] == 0x04;
+          }),
+          "a move from range 06 to range 04 re-selects slot 4 (27 16 00 04)");
+}
+
+// FA to SCROLL-F or slot 4 (old firmware) falls back to Center and says so;
+// FA to a slot READ is not proof of old firmware.
+void testScrollFRefusalFallsBackToCenter()
+{
+    {
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-705");
+        Access::scrollF(backend);
+        Access::refuse(backend, "scope.edge.read");
+        check(Access::scopeModesOffered(backend), "an FA to a slot read keeps SCROLL-F");
+    }
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    Access::scrollF(backend);
+    QSignalSpy modes(&backend, &IRadioBackend::panScopeModesChanged);
+    QSignalSpy warning(&backend, &IRadioBackend::configurationWarning);
+    Access::forget(backend);
+    Access::refuse(backend, "scope.mode");
+    check(!Access::scopeModesOffered(backend), "an FA to 27 14 00 03 withdraws SCROLL-F");
+    check(!modes.isEmpty()
+              && modes.last().at(1).toStringList() == QStringList{QStringLiteral("Center")},
+          "the unsupported scope choices are withdrawn, leaving Center (the row stays, dimmed)");
+    check(warning.count() == 1, "the operator is told why");
+    const auto mode = writes(Access::issued(backend), cmd::kScope, scope::kMode);
+    check(mode.size() == 1 && mode.front().data.size() == 2 && mode.front().data[1] == 0x00,
+          "and the radio is put back in Center");
+}
+
+// Startup initialises the panadapter from the radio's own mode: it reads
+// 27 14 first, writes SCROLL-F only when the radio is in Center, and keeps a
+// SCROLL-F or Fixed the operator left there. No client-side copy exists.
+void testScopeStartupInitialisesFromRadio()
+{
+    const auto modeWrites = [](const std::vector<CivFrame>& frames) {
+        std::vector<CivFrame> out;
+        for (const CivFrame& f : writes(frames, cmd::kScope, scope::kMode)) {
+            if (f.data.size() == 2) {
+                out.push_back(f);
+            }
+        }
+        return out;
+    };
+    const auto modeReads = [](const std::vector<CivFrame>& frames) {
+        return any(frames, [](const CivFrame& f) {
+            return f.cmd == cmd::kScope && f.hasSub && f.sub == scope::kMode && f.data.size() == 1;
+        });
+    };
+    const auto slotReads = [](const std::vector<CivFrame>& frames) {
+        return any(frames, [](const CivFrame& f) {
+            return f.cmd == cmd::kScope && f.hasSub && f.sub == scope::kEdgeNumber
+                && f.data.size() == 1;
+        });
+    };
+    for (const char* model : {"IC-7300MK2", "IC-705", "IC-9700"}) {
+        IcomCivBackend backend;
+        Access::prepare(backend, model);
+        Access::scopeStartup(backend);
+        check(modeReads(Access::issued(backend)) && slotReads(Access::issued(backend))
+                  && modeWrites(Access::issued(backend)).empty()
+                  && slotSelects(Access::issued(backend)).empty(),
+              "startup reads the radio's scope mode and edge slot before writing anything");
+        // The radio answers: Center.
+        Access::forget(backend);
+        Access::deliver(backend, frame(cmd::kScope, scope::kMode, {0x00, 0x00}));
+        auto mode = modeWrites(Access::issued(backend));
+        auto slot = slotSelects(Access::issued(backend));
+        check(mode.size() == 1 && mode.front().data == std::vector<std::uint8_t>({0x00, 0x03}),
+              "a radio found in Center is initialised to SCROLL-F");
+        check(slot.size() == 1 && slot.front().data == std::vector<std::uint8_t>({0x00, 0x04}),
+              "and slot 4 is selected");
+        Access::forget(backend);
+        Access::scopeStartup(backend);
+        Access::deliver(backend, frame(cmd::kScope, scope::kMode, {0x00, 0x00}));
+        check(Access::issued(backend).empty(), "initialisation happens once per session");
+    }
+    for (const std::uint8_t kept : {std::uint8_t{0x03}, std::uint8_t{0x01}}) {
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-7300MK2");
+        Access::scopeStartup(backend);
+        Access::forget(backend);
+        Access::deliver(backend, frame(cmd::kScope, scope::kMode, {0x00, kept}));
+        Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, kept));
+        check(modeWrites(Access::issued(backend)).empty(),
+              "a radio found in SCROLL-F or Fixed keeps the operator's mode: no 27 14 write");
+        check(slotSelects(Access::issued(backend)).empty()
+                  && edgeWrites(Access::issued(backend)).empty(),
+              "and its edge slot: no 27 16 or 27 1E write until the operator does something");
+    }
+    IcomCivBackend unsupported;
+    Access::prepare(unsupported, "IC-7300");
+    QSignalSpy modes(&unsupported, &IRadioBackend::panScopeModesChanged);
+    Access::scopeStartup(unsupported);
+    check(!modeReads(Access::issued(unsupported)) && modeWrites(Access::issued(unsupported)).empty()
+              && writes(Access::issued(unsupported), cmd::kScope, scope::kEdgeNumber).empty(),
+          "the original IC-7300's scope mode is neither read nor written");
+    check(!modes.isEmpty() && modes.last().at(1).toStringList() == QStringList{QStringLiteral("Center")},
+          "and its Scope row is published as Center-only (dimmed), not hidden");
+}
+
+// The slot the radio is found on at connect decides whose window it is. Fixed
+// on an operator slot (1-3): theirs, gestures refused, nothing written. Fixed
+// on slot 4: ours, a drag writes it. SCROLL-F on an operator slot: the first
+// gesture moves the radio to slot 4 and writes there; their preset is untouched.
+void testScopeStartupKeepsTheOperatorsSlot()
+{
+    const auto retunes = [](const std::vector<CivFrame>& frames) {
+        return any(frames, [](const CivFrame& f) {
+            return (f.cmd == cmd::kSetFreq || f.cmd == cmd::kSetFreqTrx) && !f.data.empty();
+        });
+    };
+    const auto startOn = [](IcomCivBackend& backend, std::uint8_t slot, std::uint8_t mode) {
+        Access::prepare(backend, "IC-7300MK2");
+        Access::scopeStartup(backend);
+        Access::deliver(backend, frequencyEcho(14'050'000));
+        Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, slot}));
+        Access::deliver(backend, frame(cmd::kScope, scope::kMode, {0x00, mode}));
+        Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, mode));
+        Access::forget(backend);
+    };
+    {
+        IcomCivBackend backend;
+        startOn(backend, 0x01, 0x01);
+        QSignalSpy pan(&backend, &IRadioBackend::panCenterBandwidthChanged);
+        backend.setPanCenter(QStringLiteral("0"), 14'030'000.0,
+                             IRadioBackend::PanCenterIntent::Drag);
+        Access::settleScope(backend);
+        check(!retunes(Access::issued(backend)) && edgeWrites(Access::issued(backend)).empty()
+                  && slotSelects(Access::issued(backend)).empty(),
+              "found in Fixed on slot 1: a drag neither retunes nor writes the operator's preset");
+        check(!pan.isEmpty(), "and the view is put back");
+    }
+    {
+        IcomCivBackend backend;
+        startOn(backend, 0x04, 0x01);
+        backend.setPanCenter(QStringLiteral("0"), 14'030'000.0,
+                             IRadioBackend::PanCenterIntent::Drag);
+        Access::settleScope(backend);
+        const auto edges = edgeWrites(Access::issued(backend));
+        check(!retunes(Access::issued(backend)) && edges.size() == 1 && edges.front().slot == 4
+                  && slotSelects(Access::issued(backend)).empty(),
+              "found in Fixed on slot 4: the window is ours, a drag writes it (no re-select)");
+    }
+    {
+        // Slot-4 reply first, then the session's first frequency report: ours
+        // already, so there is nothing to re-select and no edge state to reset.
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-7300MK2");
+        Access::scopeStartup(backend);
+        Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+        Access::deliver(backend, frame(cmd::kScope, scope::kMode, {0x00, 0x01}));
+        Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x01));
+        Access::awaitFirstReport(backend);
+        Access::forget(backend);
+        Access::deliver(backend, frequencyEcho(14'296'800));
+        Access::settleScope(backend);
+        check(slotSelects(Access::issued(backend)).empty()
+                  && edgeWrites(Access::issued(backend)).empty(),
+              "found on slot 4, the first frequency report writes no redundant 27 16 and no 27 1E");
+    }
+    {
+        // The session's first frequency report lands in some range; it is not a
+        // range entry, so nothing is re-selected even once the slot is known.
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-7300MK2");
+        Access::scopeStartup(backend);
+        Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x01));
+        Access::awaitFirstReport(backend);
+        Access::forget(backend);
+        Access::deliver(backend, frequencyEcho(14'296'800));
+        check(slotSelects(Access::issued(backend)).empty(),
+              "the first frequency report of a session re-selects nothing");
+        Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x01}));
+        Access::deliver(backend, frame(cmd::kScope, scope::kMode, {0x00, 0x01}));
+        Access::deliver(backend, frequencyEcho(7'100'000));
+        check(slotSelects(Access::issued(backend)).empty(),
+              "and a band change on the operator's Fixed slot leaves their slot alone");
+    }
+    {
+        // On the wire the first mode report is a sweep's mode byte, which can
+        // land before the 27 16 reply: the slot still decides once it arrives.
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-7300MK2");
+        Access::scopeStartup(backend);
+        Access::deliver(backend, frequencyEcho(14'050'000));
+        Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x01));
+        Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x01}));
+        Access::deliver(backend, frame(cmd::kScope, scope::kMode, {0x00, 0x01}));
+        Access::forget(backend);
+        backend.setPanCenter(QStringLiteral("0"), 14'030'000.0,
+                             IRadioBackend::PanCenterIntent::Drag);
+        Access::settleScope(backend);
+        check(!retunes(Access::issued(backend)) && edgeWrites(Access::issued(backend)).empty()
+                  && slotSelects(Access::issued(backend)).empty(),
+              "a Fixed sweep that lands before the slot reply still ends on the operator's slot");
+    }
+    {
+        IcomCivBackend backend;
+        startOn(backend, 0x02, 0x03);
+        backend.setPanCenter(QStringLiteral("0"), 14'030'000.0,
+                             IRadioBackend::PanCenterIntent::Drag);
+        Access::settleScope(backend);
+        const auto selects = slotSelects(Access::issued(backend));
+        const auto edges = edgeWrites(Access::issued(backend));
+        check(selects.size() == 1 && selects.front().data == std::vector<std::uint8_t>({0x00, 0x04})
+                  && edges.size() == 1 && edges.front().slot == 4,
+              "found in SCROLL-F on slot 2: the first drag selects slot 4 and writes there");
+    }
+}
+
+// A tune outside the span queues its window write behind the 05 (a CAT/TCI
+// AllowRecenter tune, or the GUI's Range reveal). If the radio refuses the 05,
+// that write is dropped before the next pump, or the refused destination's
+// window would land on the radio while the VFO stays where it was.
+void testRefusedTuneDropsItsQueuedWindow()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000));
+    Access::forget(backend);
+    backend.setSliceFrequency(0, 14'200'000.0);
+    backend.setPanCenter(QStringLiteral("0"), 14'200'000.0,
+                         IRadioBackend::PanCenterIntent::Range);
+    Access::settleScope(backend);
+    // issued() lists what went out AND what is still queued behind the 05.
+    const auto tuneOut = any(Access::issued(backend), [](const CivFrame& f) {
+        return f.cmd == cmd::kSetFreq && !f.data.empty();
+    });
+    const auto queued = edgeWrites(Access::issued(backend));
+    check(tuneOut && queued.size() == 1 && queued.front().lowerHz <= 14'200'000
+              && queued.front().upperHz >= 14'200'000,
+          "the 05 is in flight and the window write for 14.200 is queued behind it");
+    // The radio refuses the tune (FA). Only the trace is cleared: the queue
+    // and the in-flight 05 are exactly what the refusal must act on.
+    Access::forgetSent(backend);
+    Access::deliver(backend, frame(kCivNg, std::nullopt, {}));
+    Access::settleScope(backend);
+    check(edgeWrites(Access::issued(backend)).empty(),
+          "a refused tune's queued window write is dropped: neither sent nor still queued");
+    check(Access::frequency(backend) == 14'050'000, "and the VFO is still where the radio says");
+}
+
+// The slot select that rides with a refused tune's window (radio on an
+// operator slot) is dropped with it, and the slot re-read from the radio.
+void testRefusedTuneDropsItsSlotSelect()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x02}));
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000));
+    Access::forget(backend);
+    backend.setSliceFrequency(0, 14'200'000.0);
+    backend.setPanCenter(QStringLiteral("0"), 14'200'000.0,
+                         IRadioBackend::PanCenterIntent::Range);
+    Access::settleScope(backend);
+    check(slotSelects(Access::issued(backend)).size() == 1,
+          "on operator slot 2, the tune's window write queues a select of slot 4");
+    Access::forgetSent(backend);
+    Access::deliver(backend, frame(kCivNg, std::nullopt, {}));
+    Access::settleScope(backend);
+    const auto slotReads = writes(Access::issued(backend), cmd::kScope, scope::kEdgeNumber);
+    check(slotSelects(Access::issued(backend)).empty() && edgeWrites(Access::issued(backend)).empty(),
+          "a refused tune sends neither its window nor its slot select");
+    check(any(slotReads, [](const CivFrame& f) { return f.data.size() == 1; }),
+          "and the slot is re-read from the radio");
+}
+
+// SCROLL-C follows the VFO like Center and uses no edge slot: a band change
+// there re-selects nothing.
+void testScrollCUsesNoEdgeSlot()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000));
+    // The front panel switches to SCROLL-C.
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x02));
+    Access::forget(backend);
+    Access::deliver(backend, frequencyEcho(7'074'000));
+    check(slotSelects(Access::issued(backend)).empty(),
+          "in SCROLL-C a band change leaves the radio's per-band slot alone");
+}
+
+// An FA to the slot select (old firmware) must not let the SCROLL-F write
+// queued behind it reach the radio after the fallback's Center.
+void testScopeFallbackCancelsQueuedScrollF()
+{
+    const auto scrollFWrites = [](const std::vector<CivFrame>& frames) {
+        std::size_t n = 0;
+        for (const CivFrame& f : writes(frames, cmd::kScope, scope::kMode)) {
+            n += f.data == std::vector<std::uint8_t>({0x00, 0x03}) ? 1 : 0;
+        }
+        return n;
+    };
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    Access::scopeStartup(backend);
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x01}));
+    Access::deliver(backend, frame(cmd::kScope, scope::kMode, {0x00, 0x00}));
+    Access::forgetSent(backend);
+    check(scrollFWrites(Access::issued(backend)) == 1,
+          "a radio found in Center has SCROLL-F queued behind the slot select");
+    Access::refuse(backend, "scope.edge");
+    check(scrollFWrites(Access::issued(backend)) == 0,
+          "the fallback to Center drops the queued SCROLL-F write");
+}
+
+// Fixed with the VFO dragged off screen, then Scroll-F: the seeded window must
+// hold the VFO, or the radio pages the moment SCROLL-F lands.
+void testScrollFSeedHoldsTheVfo()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    Access::fixedView(backend);
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, *scopeEdgeSweep(14'250'000, 14'350'000, 0xB6, 0x01));
+    Access::forget(backend);
+    backend.setPanScopeMode(QStringLiteral("0"), 1);
+    Access::settleScope(backend);
+    const auto edges = edgeWrites(Access::issued(backend));
+    check(!edges.empty() && edges.front().lowerHz <= 14'048'000
+              && edges.front().upperHz >= 14'052'000
+              && edges.front().upperHz - edges.front().lowerHz == 100'000,
+          "Fixed to Scroll-F seeds the on-screen width moved to hold the VFO >= 2 kHz inside");
+}
+
+// An operator pick before the startup mode report lands is the mode now: the
+// late Center report does not initialize SCROLL-F over it.
+void testOperatorPickEndsStartupInit()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scopeStartup(backend);
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+    QSignalSpy lit(&backend, &IRadioBackend::panScopeModeChanged);
+    backend.setPanScopeMode(QStringLiteral("0"), 2);
+    Access::deliver(backend, frame(cmd::kScope, scope::kMode, {0x00, 0x00}));
+    Access::settleScope(backend);
+    check(!any(writes(Access::issued(backend), cmd::kScope, scope::kMode), [](const CivFrame& f) {
+              return f.data == std::vector<std::uint8_t>({0x00, 0x03});
+          }),
+          "a Center report after the operator picked Fixed writes no SCROLL-F");
+    check(!lit.isEmpty() && lit.first().at(1).toInt() == 2
+              && std::ranges::none_of(lit, [](const QList<QVariant>& args) {
+                     return args.at(1).toInt() == 1;
+                 }),
+          "and Scroll-F is never lit over the operator's pick");
+}
+
+// Lock view: the record says a scope with SCROLL-F and Fixed can hold its
+// window, and panViewHoldChanged says whether each pan holds right now.
+void testViewHoldFollowsScopeMode()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    QSignalSpy holds(&backend, &IRadioBackend::panViewHoldChanged);
+    const auto last = [&holds] { return holds.isEmpty() ? QVariant() : holds.last().at(1); };
+    Access::scopeStartup(backend);
+    check(backend.capabilities().panViewHold
+              && backend.capabilities().panViewHold->holdableSpanFraction == 1.0,
+          "a scope offering SCROLL-F and Fixed declares it can hold the whole window");
+    check(last() == QVariant(false), "nothing holds before the radio reports a scope mode");
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x03));
+    check(last() == QVariant(true), "SCROLL-F holds");
+    const qsizetype announced = holds.count();
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x03));
+    check(holds.count() == announced, "an unchanged mode announces nothing");
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x02));
+    check(last() == QVariant(false), "SCROLL-C follows the tuned frequency: no hold");
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x01));
+    check(last() == QVariant(true), "Fixed never pages, so it holds");
+    QSignalSpy placements(&backend, &IRadioBackend::panZoomPlacementChanged);
+    backend.setPanScopeMode(QStringLiteral("0"), 0);
+    Access::holdScopeModeGraceOpen(backend);
+    check(!placements.isEmpty() && last() == QVariant(true),
+          "a pick still in flight moves the placement but keeps the reported mode's hold");
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x00));
+    check(last() == QVariant(false), "Center follows every tune: no hold");
+    Access::settleScope(backend);
+
+    IcomCivBackend centerOnly;
+    Access::prepare(centerOnly, "IC-7300");
+    Access::scopeStartup(centerOnly);
+    check(!centerOnly.capabilities().panViewHold, "a Center-only radio declares no hold");
+}
+
+// A sweep with no window during the hold neither confirms nor refutes the
+// edge write: the target stays and nothing is re-read.
+void testZeroWidthSweepKeepsTheHold()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000));
+    Access::forget(backend);
+    backend.setPanCenter(QStringLiteral("0"), 14'030'000.0, IRadioBackend::PanCenterIntent::Drag);
+    Access::settleScope(backend);
+    check(edgeWrites(Access::issued(backend)).size() == 1, "the drag writes its window");
+    Access::forgetSent(backend);
+    Access::deliver(backend, *scopeEdgeSweep(14'050'000, 14'050'000));
+    check(!any(writes(Access::issued(backend), cmd::kScope, scope::kEdgeNumber),
+               [](const CivFrame& f) { return f.data.size() == 1; })
+              && Access::holdRemainingMs(backend) > 0,
+          "a zero-width sweep during the hold re-reads nothing and keeps the hold");
+}
+
+// A slot read answered before our own select went out describes the slot that
+// select replaces: the backend keeps slot 4 and re-selects it on a band change.
+void testStaleSlotReadDoesNotOverrideOurSelect()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scopeStartup(backend);
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    // A Center sweep lands before the 27 16 read is answered: initialized.
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x00));
+    check(slotSelects(Access::issued(backend)).size() == 1, "Center at startup selects slot 4");
+    // The read, sent before that select, answers with the operator's slot 2.
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x02}));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x03));
+    Access::forget(backend);
+    Access::deliver(backend, frequencyEcho(7'074'000));
+    check(!slotSelects(Access::issued(backend)).empty(),
+          "the stale slot-2 reply did not displace slot 4: a band change re-selects it");
+}
+
+// A corrective drag back to the window still on screen must go out while an
+// earlier write is unconfirmed, or the scope settles on the earlier gesture
+// once that write's sweep lands. Once confirmed, a repeat is deduplicated.
+void testCorrectiveDragSurvivesAnUnconfirmedWrite()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000));
+    Access::forget(backend);
+    backend.setPanCenter(QStringLiteral("0"), 14'030'000.0, IRadioBackend::PanCenterIntent::Drag);
+    Access::settleScope(backend);
+    auto edges = edgeWrites(Access::issued(backend));
+    check(edges.size() == 1 && edges.front().lowerHz == 13'980'000, "the first drag writes 13.980-14.080");
+    // Back to 14.050 before that write's sweep has arrived.
+    Access::forget(backend);
+    backend.setPanCenter(QStringLiteral("0"), 14'050'000.0, IRadioBackend::PanCenterIntent::Drag);
+    Access::settleScope(backend);
+    edges = edgeWrites(Access::issued(backend));
+    check(edges.size() == 1 && edges.front().lowerHz == 14'000'000 && edges.front().upperHz == 14'100'000,
+          "the drag back to the window still on screen is written while the first is unconfirmed");
+    // The radio confirms the correction: a repeat of it is now a no-op.
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000));
+    Access::forget(backend);
+    backend.setPanCenter(QStringLiteral("0"), 14'050'000.0, IRadioBackend::PanCenterIntent::Drag);
+    Access::settleScope(backend);
+    check(edgeWrites(Access::issued(backend)).empty(), "a confirmed window is not rewritten");
+}
+
+// A Fixed on one of the operator's presets lights no Scope button, so a click
+// on Fixed is a request (not "already selected") and reclaims slot 4 with the
+// window on screen; the operator's presets are never written.
+void testFixedClickReclaimsSlotFour()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    QSignalSpy lit(&backend, &IRadioBackend::panScopeModeChanged);
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x01}));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x01));
+    check(!lit.isEmpty() && lit.last().at(1).toInt() == -1,
+          "a Fixed on the operator's slot 1 lights no Scope button");
+    Access::forget(backend);
+    backend.setPanScopeMode(QStringLiteral("0"), 2);
+    Access::settleScope(backend);
+    const auto selects = slotSelects(Access::issued(backend));
+    const auto modes = writes(Access::issued(backend), cmd::kScope, scope::kMode);
+    const auto edges = edgeWrites(Access::issued(backend));
+    check(selects.size() == 1 && selects.front().data == std::vector<std::uint8_t>({0x00, 0x04})
+              && modes.size() == 1 && modes.front().data == std::vector<std::uint8_t>({0x00, 0x01})
+              && !edges.empty()
+              && std::ranges::all_of(edges, [](const EdgeWrite& e) { return e.slot == 4; }),
+          "clicking Fixed selects slot 4, keeps Fixed, and writes only our slot");
+    check(lit.last().at(1).toInt() == 2, "and Fixed lights");
+    // The radio confirms: Fixed on slot 4 is ours.
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x01));
+    check(lit.last().at(1).toInt() == 2, "and stays lit once the radio confirms slot 4");
+}
+
+// Fixed chosen here, but the radio shows one of the operator's slots (picked on
+// its front panel): the window is theirs, a retune would not move it, so a
+// drag or a zoom is refused rather than falling through to Center's retune.
+void testFixedOnOperatorSlotRefusesGestures()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    Access::fixedView(backend);
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x01));
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x01}));
+    const auto retunes = [](const std::vector<CivFrame>& frames) {
+        return any(frames, [](const CivFrame& f) {
+            return (f.cmd == cmd::kSetFreq || f.cmd == cmd::kSetFreqTrx) && !f.data.empty();
+        });
+    };
+    Access::forget(backend);
+    QSignalSpy pan(&backend, &IRadioBackend::panCenterBandwidthChanged);
+    backend.setPanCenter(QStringLiteral("0"), 14'030'000.0, IRadioBackend::PanCenterIntent::Drag);
+    backend.setPanBandwidth(QStringLiteral("0"), 50'000.0);
+    Access::settleScope(backend);
+    check(!retunes(Access::issued(backend)), "a drag on the operator's Fixed slot does not retune");
+    check(edgeWrites(Access::issued(backend)).empty()
+              && writes(Access::issued(backend), cmd::kScope, scope::kSpan).empty(),
+          "nor writes their preset or a dead span");
+    check(!pan.isEmpty(), "and the view is put back");
+}
+
+// B/S placement mirrors what setPanCenter()/setPanBandwidth() honor in each
+// scope mode, and a centred zoom lands the allocation on screen even when our
+// Fixed window is far from the VFO.
+void testZoomPlacementFollowsScopeMode()
+{
+    const auto last = [](const QSignalSpy& spy) {
+        return spy.isEmpty() ? PanZoomPlacement::Unknown
+                             : spy.last().at(1).value<PanZoomPlacement>();
+    };
+    {
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-705");
+        Access::scrollF(backend);   // scope started; the Center sweep below sets the mode
+        QSignalSpy placement(&backend, &IRadioBackend::panZoomPlacementChanged);
+        Access::deliver(backend, *scopeSweep(14'050'000, 25'000));
+        check(last(placement) == PanZoomPlacement::FitAroundCenter,
+              "Center mode zooms by span around the radio's centre");
+    }
+    {
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-7300MK2");
+        Access::scrollF(backend);
+        QSignalSpy placement(&backend, &IRadioBackend::panZoomPlacementChanged);
+        Access::deliver(backend, frequencyEcho(14'050'000));
+        Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000));
+        check(last(placement) == PanZoomPlacement::CenterAllocation,
+              "SCROLL-F centres the allocation");
+    }
+    {
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-7300MK2");
+        Access::scrollF(backend);
+        Access::fixedView(backend);
+        QSignalSpy placement(&backend, &IRadioBackend::panZoomPlacementChanged);
+        Access::deliver(backend, frequencyEcho(14'050'000));
+        Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000, 0xB6, 0x01));
+        Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x01}));
+        check(last(placement) == PanZoomPlacement::Unavailable,
+              "a Fixed on the operator's slot 1 makes band/segment zoom unavailable");
+    }
+    {
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-7300MK2");
+        Access::scrollF(backend);
+        Access::fixedView(backend);
+        QSignalSpy placement(&backend, &IRadioBackend::panZoomPlacementChanged);
+        Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+        Access::deliver(backend, frequencyEcho(14'050'000));
+        Access::deliver(backend, *scopeEdgeSweep(12'000'000, 13'000'000, 0xB6, 0x01));
+        check(last(placement) == PanZoomPlacement::CenterAllocation,
+              "our Fixed on slot 4 centres the allocation");
+        Access::forget(backend);
+        backend.setPanCenter(QStringLiteral("0"), 14'047'500.0, IRadioBackend::PanCenterIntent::Range);
+        backend.setPanBandwidth(QStringLiteral("0"), 45'000.0);
+        Access::settleScope(backend);
+        const auto edges = edgeWrites(Access::issued(backend));
+        check(edges.size() == 1 && edges.front().slot == 4
+                  && edges.front().lowerHz <= 14'025'000 && edges.front().upperHz >= 14'070'000
+                  && edges.front().upperHz - edges.front().lowerHz == 45'000,
+              "a centred zoom from a window at 12-13 MHz shows 14.025-14.070 MHz");
+    }
+}
+
+// An edge-pan that carries the VFO across an edge-range boundary takes the
+// window with it: the Drag centre is placed in the VFO's range, not the one on
+// screen. A pan drag (no VFO motion) still stops at the boundary.
+void testScrollFEdgePanCrossesRangeBoundary()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    Access::deliver(backend, frequencyEcho(7'990'000));
+    Access::deliver(backend, *scopeEdgeSweep(7'961'000, 8'000'000));
+
+    // Edge-pan tick: the GUI tunes to 8.005 (range 05), then asks for a centre
+    // just past the window, exactly as MainWindow's edgePanTuneRequested does.
+    Access::forget(backend);
+    backend.setSliceFrequency(0, 8'005'000.0);
+    backend.setPanCenter(QStringLiteral("0"), 7'990'000.0, IRadioBackend::PanCenterIntent::Drag);
+    Access::settleScope(backend);
+    auto edges = edgeWrites(Access::issued(backend));
+    check(edges.size() == 1 && edges.front().range == 5 && edges.front().lowerHz == 8'000'000,
+          "an edge-pan tracking a VFO that crossed 8.000 MHz writes the range-05 window");
+    check(edges.size() == 1 && edges.front().lowerHz <= 8'005'000 - 2'000
+              && edges.front().upperHz >= 8'005'000 + 2'000,
+          "and that window holds the VFO");
+
+    // A pan drag with no VFO motion stays in the shown range and stops at 8.000.
+    // The radio reports the VFO back at 7.990 after our last tune (8.005), so
+    // that tune is no longer the VFO and this Drag tracks nothing.
+    // The radio showed the range-05 window the edge-pan wrote, then the VFO
+    // came back to 7.990 and the radio paged to a range-04 window.
+    Access::deliver(backend, *scopeEdgeSweep(8'000'000, 8'039'000));
+    Access::ageCommandedTune(backend, 1);
+    Access::deliver(backend, frequencyEcho(7'990'000));
+    Access::deliver(backend, *scopeEdgeSweep(7'961'000, 8'000'000));
+    Access::forget(backend);
+    backend.setPanCenter(QStringLiteral("0"), 8'050'000.0, IRadioBackend::PanCenterIntent::Drag);
+    Access::settleScope(backend);
+    edges = edgeWrites(Access::issued(backend));
+    // The request clamps into the shown range, to 7.961-8.000: the window
+    // already on screen, so the flush deduplicates it and nothing is sent.
+    // That is the stop at the boundary, asserted as the no-write it is.
+    check(edges.empty(), "a pan drag with the VFO at 7.990 cannot take the window past 8.000: "
+                         "the clamped window is the one on screen, so nothing is written");
+    check(!any(Access::issued(backend), [](const CivFrame& f) {
+              return f.cmd == cmd::kSetFreq || f.cmd == cmd::kSetFreqTrx;
+          }),
+          "and the pan drag did not retune");
+}
+
+// Synthetic IC-7110 fixtures from A7894-4J. Assert what actually entered the
+// scheduler, including its selector byte; generic FB carries no such identity.
+bool containsRegister(const std::vector<CivFrame>& frames, std::uint8_t command,
+                      std::uint8_t selector, const std::vector<std::uint8_t>& payload = {})
+{
+    return any(frames, [&](const CivFrame& f) {
+        return f.cmd == command && f.hasSub && f.sub == selector && f.data == payload;
+    });
+}
+
+void testIc7110MainVfoAndSelectedBand()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7110");
+    Access::sendConnectReadBurst(backend);
+    const auto startup = Access::issued(backend);
+    check(containsRegister(startup, 0x25, 0) && containsRegister(startup, 0x26, 0)
+              && containsRegister(startup, 0x07, 0xD2) && containsRegister(startup, 0x16, 0x59)
+              && containsRegister(startup, 0x1A, 0x05, {0x01, 0x22}),
+          "IC-7110 startup reads the selected MAIN VFO, hardware focus, dualwatch and Wi-Fi output");
+    check(!any(startup, [](const CivFrame& f) {
+              return f.cmd == 0x29 || (f.cmd == 0x07 && (f.sub == 0xC2 || f.sub == 0xD0
+                  || f.sub == 0xD1 || f.sub == 0xB0 || !f.data.empty()))
+                  || ((f.cmd == 0x25 || f.cmd == 0x26) && f.sub == 1);
+          }), "IC-7110 startup leaves hardware focus, MAIN/SUB exchange and other VFO alone");
+    Access::scopeStartup(backend);
+    Access::forget(backend);
+    backend.setSliceMode(0, QStringLiteral("LSB"));
+    check(writes(Access::issued(backend), 0x26, {}).empty(),
+          "IC-7110 waits for the active VFO filter before writing a mode");
+    Access::deliver(backend, frame(0x07, 0xD2, {1})); // front-panel focus on SUB
+    Access::deliver(backend, frame(0x27, 0x12, {0})); // the only displayed pan is MAIN
+    Access::deliver(backend, frame(0x25, 0, encodeFreq(14'200'000)));
+    Access::deliver(backend, frame(0x26, 0, {0x01, 0, 3}));
+    check(Access::frequency(backend) == 14'200'000
+              && backend.profileMap().value("selectedBand").toInt() == 1,
+          "the selected MAIN VFO is readable while the front panel controls SUB");
+
+    QSignalSpy slice(&backend, &IRadioBackend::sliceChanged);
+    Access::deliver(backend, frame(0x25, 1, encodeFreq(14'300'000)));
+    Access::deliver(backend, frame(0x26, 1, {0x02, 0, 1}));
+    Access::deliver(backend, frame(0x25, 0, encodeFreq(7'200'000)), 1, 0xE1);
+    Access::deliver(backend, frequencyEcho(145'100'000));
+    Access::deliver(backend, frame(0x01, {}, {0x05, 1}));
+    check(Access::frequency(backend) == 14'200'000 && slice.isEmpty(),
+          "other MAIN VFO, foreign-controller and untagged reports cannot relabel a slice");
+
+    Access::forget(backend);
+    backend.setSliceFrequency(1, 145'200'000);
+    backend.setSliceMode(1, QStringLiteral("FM"));
+    check(Access::issued(backend).empty(), "a direct SUB edit cannot write to MAIN");
+    backend.setSliceFrequency(0, 14'250'000);
+    backend.setSliceMode(0, QStringLiteral("LSB"));
+    const auto changes = Access::issued(backend);
+    check(containsRegister(changes, 0x25, 0, encodeFreq(14'250'000))
+              && containsRegister(changes, 0x26, 0, {0x00, 0, 3}),
+          "MAIN tuning and mode use selector 00 and preserve the radio-confirmed filter");
+
+    TxTestAuthority authority;
+    backend.setTransmitContext(authority.context);
+    Access::forget(backend);
+    backend.setKeying(true, authority.operation);
+    backend.setTune(true, 10, authority.operation);
+    QSignalSpy errors(&backend, &IRadioBackend::extensionError);
+    backend.invokeExtension("icom", "civ.send", 5, "1c 00 01");
+    check(!any(Access::issued(backend), keysTransmitter) && !Access::tuning(backend)
+              && errors.size() == 1 && errors.first().at(0).toULongLong() == 5,
+          "IC-7110 RX bring-up refuses PTT, TUNE and raw keying even with a current TX grant");
+}
+
+void testIc7110RegionalReadbackAndTune()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7110");
+    Access::deliver(backend, frame(0x27, 0x12, {0}));
+    Access::deliver(backend, frame(0x25, 0, encodeFreq(145'990'000)));
+    QSignalSpy slices(&backend, &IRadioBackend::sliceChanged);
+    QSignalSpy warnings(&backend, &IRadioBackend::configurationWarning);
+    Access::deliver(backend, frame(0x25, 0, encodeFreq(147'000'000)));
+    check(Access::frequency(backend) == 147'000'000 && slices.size() == 1
+              && qvariant_cast<SliceDelta>(slices.first().at(1)).frequency == 147.0
+              && warnings.size() == 1 && warnings.first().at(0).toString().contains("IC-7110 region"),
+          "an out-of-region MAIN readback updates the slice and points to the region setting");
+    Access::deliver(backend, frame(0x25, 0, encodeFreq(445'000'000)));
+    auto malformed = encodeFreq(147'000'000);
+    malformed[0] = 0xFA;
+    Access::deliver(backend, frame(0x25, 0, malformed));
+    Access::deliver(backend, frame(0x25, 0, encodeFreq(450'000'001)));
+    check(Access::frequency(backend) == 445'000'000 && slices.size() == 2 && warnings.size() == 1,
+          "another plausible readback publishes without repeating the warning; malformed or implausible replies do not");
+
+    Access::forget(backend);
+    backend.setSliceFrequency(0, 147'000'000);
+    check(!containsRegister(Access::issued(backend), 0x25, 0, encodeFreq(147'000'000)),
+          "the same out-of-region frequency remains unavailable for app tuning");
+}
+
+void testIc7110RapidMainVfoEdits()
+{
+    for (const bool expire : {false, true}) {
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-7110");
+        Access::scopeStartup(backend);
+        Access::deliver(backend, frame(0x27, 0x12, {0}));
+        Access::deliver(backend, frame(0x26, 0, {0x01, 0, 3})); // USB/FIL3
+        Access::forget(backend);
+        backend.setSliceMode(0, QStringLiteral("LSB"));
+        Access::pumpNextSlot(backend);
+        backend.setSliceMode(0, QStringLiteral("FM"));
+        backend.setSliceMode(0, QStringLiteral("USB"));
+        backend.setSliceFilterPreset(0, 2);
+        backend.setSliceFilterPreset(0, 1);
+        const auto first = writes(Access::issued(backend), 0x26, 0);
+        check(first.size() == 1 && first.front().data == std::vector<std::uint8_t>{0x00, 0, 3},
+              "rapid mode/filter edits wait for the first compound write to read back");
+        Access::forgetSent(backend);
+        Access::deliver(backend, frame(kCivOk, {}, {}));
+        Access::pumpConfirmation(backend);
+        check(writes(Access::issued(backend), 0x26, 0).empty(),
+              "a generic ACK never releases a compound edit");
+        if (expire) { Access::expireMainVfoEdit(backend); }
+        Access::deliver(backend, frame(0x26, 0, {0x00, 0, 3})); // LSB/FIL3
+        const auto next = writes(Access::issued(backend), 0x26, 0);
+        if (expire) {
+            check(next.empty(), "a late readback discards expired follow-up edits");
+        } else {
+            check(next.size() == 1 && next.front().data == std::vector<std::uint8_t>{0x01, 0, 1},
+                  "confirmed LSB issues exactly one follow-up for the final USB and FIL1 edits");
+            Access::pumpNextSlot(backend);
+            Access::forgetSent(backend);
+            Access::deliver(backend, frame(kCivNg, {}, {}));
+            Access::pumpConfirmation(backend);
+            Access::deliver(backend, frame(0x26, 0, {0x00, 0, 3}));
+            check(writes(Access::issued(backend), 0x26, 0).empty(),
+                  "a refused final edit does not replay on the next radio readback");
+        }
+    }
+}
+
+void testIc7110DualwatchAndScopeSource()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7110");
+    Access::scopeStartup(backend);
+    Access::forget(backend);
+    const auto initial = backend.profileMap();
+    check(initial.contains("dualWatch") && initial.value("dualWatch").isNull()
+              && initial.contains("scopeSource") && initial.value("scopeSource").isNull(),
+          "IC-7110 dualwatch and scope source start unknown");
+    QSignalSpy errors(&backend, &IRadioBackend::extensionError);
+    backend.invokeExtension("icom", "scope.reference", 4, 4.5);
+    check(errors.size() == 1 && Access::issued(backend).empty(),
+          "a scope write requires an observed source");
+    Access::deliver(backend, frame(0x16, 0x59, {0}));
+    backend.invokeExtension("icom", "receiver.dualwatch", 2, "on");
+    Access::pumpNextSlot(backend);
+    Access::deliver(backend, frame(kCivOk, {}, {}));
+    Access::pumpNextSlot(backend);
+    const auto watch = Access::issued(backend);
+    check(containsRegister(watch, 0x16, 0x59, {1}) && containsRegister(watch, 0x16, 0x59)
+              && !backend.profileMap().value("dualWatch").toBool(),
+          "dualwatch writes 16 59 01 and reads it back; FB alone cannot turn it on");
+    Access::deliver(backend, frame(0x16, 0x59, {1}));
+    Access::deliver(backend, frame(0x16, 0x59, {2}));
+    check(backend.profileMap().value("dualWatch").toBool(),
+          "a valid radio confirmation enables dualwatch; an invalid one leaves it intact");
+
+    QSignalSpy spectrum(&backend, &IRadioBackend::spectrumFrameReady);
+    const auto main = *scopeEdgeSweep(14'100'000, 14'200'000, 0xBA, 0x01, 0);
+    const auto sub = *scopeEdgeSweep(145'100'000, 145'200'000, 0xBA, 0x01, 1);
+    Access::deliver(backend, frame(0x27, 0x12, {0}));
+    Access::deliver(backend, main);
+    check(spectrum.size() == 1 && backend.profileMap().value("scopeFrameSource") == 0,
+          "a MAIN-tagged sweep publishes on the confirmed MAIN scope");
+    Access::forget(backend);
+    QSignalSpy refusal(&backend, &IRadioBackend::configurationWarning);
+    backend.invokeExtension("icom", "scope.source", 3, "sub");
+    Access::pumpNextSlot(backend);
+    Access::deliver(backend, frame(kCivNg, {}, {}));
+    check(refusal.size() == 1 && refusal.first().at(0).toString().contains("scope-source request")
+              && backend.profileMap().value("scopeSource") == 0,
+          "a scope-source refusal is reported and preserves the radio-confirmed source");
+    Access::forget(backend);
+    backend.invokeExtension("icom", "scope.source", 3, "sub");
+    Access::pumpNextSlot(backend);
+    Access::deliver(backend, frame(kCivOk, {}, {}));
+    Access::pumpNextSlot(backend);
+    const auto change = Access::issued(backend);
+    check(containsRegister(change, 0x27, 0x12, {1}) && containsRegister(change, 0x27, 0x12)
+              && backend.profileMap().value("scopeSource") == 0,
+          "scope source writes 27 12 01 and awaits a data-bearing source readback");
+    QSignalSpy sliceContext(&backend, &IRadioBackend::sliceChanged);
+    QSignalSpy sourceMessages(&backend, &IRadioBackend::configurationWarning);
+    Access::deliver(backend, frame(0x27, 0x12, {1}));
+    check(sliceContext.size() == 1 && qvariant_cast<SliceDelta>(sliceContext.last().at(1)).inCapture == false
+              && qvariant_cast<SliceDelta>(sliceContext.last().at(1)).txSlice == false
+              && sourceMessages.size() == 1 && sourceMessages.last().at(0).toString().contains("SUB scope preview"),
+          "SUB preview identifies its source and marks the MAIN slice out of capture and RX-only");
+    Access::deliver(backend, frame(0x27, 0x12, {2}));
+    Access::ageScopeSelector(backend, 2000);
+    Access::deliver(backend, main); // late old-source packet after hardware confirmation
+    const auto waiting = backend.profileMap();
+    check(waiting.value("scopeSource") == 1 && waiting.value("scopeFrameSource").isNull()
+              && spectrum.size() == 1,
+          "a late MAIN sweep cannot fill the newly selected SUB scope");
+    auto malformed = sub;
+    malformed.data.back() = 161;
+    Access::deliver(backend, malformed);
+    auto outOfRange = sub;
+    outOfRange.data.resize(15);
+    outOfRange.data[14] = 1;
+    malformed = outOfRange;
+    malformed.data[2] = 0x11;
+    Access::deliver(backend, malformed);
+    malformed = outOfRange;
+    malformed.data.push_back(0);
+    Access::deliver(backend, malformed);
+    check(spectrum.size() == 1 && backend.profileMap().value("scopeFrameSource").isNull(),
+          "out-of-range amplitudes, USB divisions and surplus OOR bytes cannot confirm a Wi-Fi scope");
+    Access::deliver(backend, sub);
+    check(spectrum.size() == 2 && spectrum.last().at(0).toInt() == 0
+              && spectrum.last().at(1).toByteArray().size() == 475 * sizeof(float)
+              && backend.profileMap().value("scopeFrameSource") == 1,
+          "SUB sends 475 native bins to the same pan after its first matching sweep");
+    Access::deliver(backend, outOfRange);
+    check(spectrum.size() == 3 && backend.profileMap().value("scopeFrameSource") == 1,
+          "a header-only out-of-range Wi-Fi sweep still identifies the selected scope");
+    Access::forget(backend);
+    backend.setSliceFrequency(0, 145'180'000);
+    backend.setPanCenter(QStringLiteral("0"), 145'180'000, IRadioBackend::PanCenterIntent::Drag);
+    Access::settleScope(backend);
+    check(writes(Access::issued(backend), 0x25, {}).empty()
+              && writes(Access::issued(backend), cmd::kSetFreq, {}).empty(),
+          "a SUB display gesture cannot tune MAIN");
+    Access::deliver(backend, frame(0x27, 0x12, {0}));
+    check(!sliceContext.isEmpty() && qvariant_cast<SliceDelta>(sliceContext.last().at(1)).inCapture == true
+              && qvariant_cast<SliceDelta>(sliceContext.last().at(1)).txSlice == false
+              && sourceMessages.last().at(0).toString().contains("MAIN scope selected"),
+          "returning to MAIN restores the slice and replaces the preview notice");
+}
+
+void testIc7110SourceChangeRetiresGestures()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7110");
+    Access::scopeStartup(backend);
+    Access::deliver(backend, frame(0x27, 0x12, {0}));
+    Access::deliver(backend, frame(0x26, 0, {0x01, 0, 1}));
+    Access::deliver(backend, *scopeSweep(14'100'000, 50'000));
+    Access::forget(backend);
+
+    // A reported scope change can arrive from the front panel while an
+    // operator gesture awaits FB/FA. Other gestures queue behind it.
+    backend.setPanScopeMode(QStringLiteral("0"), 0);
+    Access::pumpNextSlot(backend);
+    check(Access::inFlightKey(backend) == "scope.mode", "MAIN scope-mode write is in flight");
+    backend.setPanBandwidth(QStringLiteral("0"), 200'000.0);
+    backend.setSliceFrequency(0, 14'225'000);
+    backend.setSliceMode(0, QStringLiteral("LSB"));
+    backend.invokeExtension("icom", "scope.reference", 5, -4.5);
+    const auto pending = Access::issued(backend);
+    check(!writes(pending, 0x25, 0).empty() && !writes(pending, 0x26, 0).empty()
+              && !writes(pending, 0x27, 0x15).empty() && !writes(pending, 0x27, 0x19).empty(),
+          "MAIN tune, mode, zoom and REF wait behind the first write");
+
+    Access::forgetSent(backend);
+    Access::deliver(backend, frame(0x27, 0x12, {1}));
+    Access::deliver(backend, frame(kCivNg, {}, {}));
+    Access::settle(backend);
+    const auto remaining = Access::issued(backend);
+    check(Access::scopeModesOffered(backend)
+              && writes(remaining, 0x25, 0).empty() && writes(remaining, 0x26, 0).empty()
+              && !any(remaining, [](const CivFrame& f) {
+                  return f.cmd == 0x27 && f.sub >= 0x14 && f.data.size() > 1;
+              }),
+          "a source change retires queued MAIN writes and an old NG cannot reconfigure SUB");
+
+    QSignalSpy modes(&backend, &IRadioBackend::panScopeModeChanged);
+    Access::deliver(backend, frame(0x27, 0x14, {1, 3}));
+    Access::deliver(backend, *scopeEdgeSweep(145'000'000, 145'100'000, 0xBA, 3, 1));
+    Access::deliver(backend, frame(0x27, 0x12, {1}));
+    check(modes.size() == 1, "a repeated scope-source report and matching sweep publish Scroll-F once");
+}
+
+void testIc705IdentityGatesAudioAndTxSlice()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    Access::forgetIdentity(backend);
+    QSignalSpy changed(&backend, &IRadioBackend::sliceChanged);
+    QSignalSpy monitor(&backend, &IRadioBackend::audioFrameReady);
+    const std::vector<float> mono(4096, 0.25f);
+
+    Access::sessionConnected(backend);
+    Access::audio(backend, mono);
+    check(std::ranges::any_of(changed, [](const auto& signal) {
+              return qvariant_cast<SliceDelta>(signal.at(1)).txSlice == false;
+          }) && std::ranges::none_of(changed, [](const auto& signal) {
+              return qvariant_cast<SliceDelta>(signal.at(1)).txSlice == true;
+          }) && monitor.isEmpty(),
+          "an unidentified IC-705 has neither receive audio nor an assigned TX slice");
+    Access::deliver(backend, frame(0x19, 0, {0xA4}));
+    Access::audio(backend, mono);
+    check(std::ranges::any_of(changed, [](const auto& signal) {
+              return qvariant_cast<SliceDelta>(signal.at(1)).txSlice == true;
+          }) && !monitor.isEmpty(),
+          "IC-705 identification restores receive audio and assigns its TX slice");
+}
+
+void testIc7110MonitorAudio()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7110");
+    Access::forgetIdentity(backend);
+    Access::sessionConnected(backend);
+    QSignalSpy monitor(&backend, &IRadioBackend::audioFrameReady);
+    QSignalSpy slices(&backend, &IRadioBackend::sliceAudioFrameReady);
+    const std::vector<float> mono(4096, 0.25f);
+    Access::audio(backend, mono);
+    check(monitor.isEmpty() && slices.isEmpty(), "unidentified Wi-Fi audio waits for CI-V identity");
+    Access::deliver(backend, frame(0x19, 0, {0xBA}));
+    Access::deliver(backend, frame(0x1A, 0x05, {0x01, 0x14, 0})); // IC-705 output item
+    Access::audio(backend, mono);
+    check(monitor.isEmpty() && slices.isEmpty() && backend.profileMap().value("lanOutput") == -1,
+          "an unrelated model's AF setting cannot qualify IC-7110 Wi-Fi audio");
+    Access::deliver(backend, frame(0x1A, 0x05, {0x01, 0x22, 0}));
+    Access::audio(backend, mono);
+    check(!monitor.isEmpty() && slices.isEmpty() && backend.profileMap().value("lanOutput") == 0,
+          "confirmed AF reaches the monitor while receiver attribution remains unknown");
+    const auto previous = monitor.size();
+    Access::deliver(backend, frame(0x1A, 0x05, {0x01, 0x22, 1}));
+    Access::audio(backend, mono);
+    check(monitor.size() == previous && slices.isEmpty() && backend.profileMap().value("lanOutput") == 1,
+          "a front-panel switch to Wi-Fi IF stops monitor audio");
+
+    const auto rows = backend.controlMap();
+    const auto row = std::ranges::find_if(rows, [](const QVariant& v) {
+        return v.toMap().value("id") == QStringLiteral("audio.output");
+    });
+    check(row != rows.end() && row->toMap().value("wiring") == QStringLiteral("decode-only")
+              && row->toMap().value("civ") == QStringLiteral("1a 05"),
+          "the IC-7110 registry exposes Wi-Fi output as a read-only SET item");
+}
+
+// IC-9700 Dual scope interleaves MAIN and SUB sweeps: the pan follows the scope
+// it is on and drops the other's, so its edge state is not reset every sweep.
+void testDualScopeFollowsOneScope()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-9700");
+    Access::scrollF(backend);
+    Access::deliver(backend, frequencyEcho(145'500'000));
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+    Access::deliver(backend, *scopeEdgeSweep(145'400'000, 145'600'000, 0xA2));
+    Access::forget(backend);
+    QSignalSpy frames(&backend, &IRadioBackend::spectrumFrameReady);
+    for (int i = 0; i < 10; ++i) {
+        Access::deliver(backend, *scopeEdgeSweep(430'000'000, 430'200'000, 0xA2, 0x03, 0x01));
+        Access::deliver(backend, *scopeEdgeSweep(145'400'000, 145'600'000, 0xA2, 0x03, 0x00));
+    }
+    check(!any(Access::issued(backend), [](const CivFrame& f) {
+              return f.cmd == cmd::kScope && f.hasSub && !f.data.empty() && f.data[0] == 0x01;
+          }),
+          "Dual scope: SUB's interleaved sweeps trigger no SUB reads or writes");
+    check(frames.size() == 10, "and only MAIN's ten sweeps reach the panadapter");
+    backend.setPanCenter(QStringLiteral("0"), 145'480'000.0, IRadioBackend::PanCenterIntent::Drag);
+    Access::settleScope(backend);
+    check(edgeWrites(Access::issued(backend)).size() == 1,
+          "and a drag on MAIN still writes its window (slot 4 was not forgotten)");
+}
+
+// IC-9700: when the radio starts streaming the other scope, its mode is read
+// and kept or initialised exactly as at startup, never overwritten with ours.
+void testScopeSelectorChangeReadsTheOtherScope()
+{
+    const auto modeWritesTo = [](const std::vector<CivFrame>& frames, std::uint8_t selector) {
+        std::vector<CivFrame> out;
+        for (const CivFrame& f : writes(frames, cmd::kScope, scope::kMode)) {
+            if (f.data.size() == 2 && f.data[0] == selector) {
+                out.push_back(f);
+            }
+        }
+        return out;
+    };
+    const auto modeReadOf = [](const std::vector<CivFrame>& frames, std::uint8_t selector) {
+        return any(frames, [&](const CivFrame& f) {
+            return f.cmd == cmd::kScope && f.hasSub && f.sub == scope::kMode
+                && f.data.size() == 1 && f.data[0] == selector;
+        });
+    };
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-9700");
+    Access::scrollF(backend);
+    Access::deliver(backend, frequencyEcho(145'500'000));
+    Access::deliver(backend, frame(cmd::kScope, scope::kEdgeNumber, {0x00, 0x04}));
+    Access::deliver(backend, *scopeEdgeSweep(145'400'000, 145'600'000, 0xA2));
+
+    // The front panel switches to SUB: MAIN falls silent, then selector 01 arrives.
+    Access::forget(backend);
+    Access::ageScopeSelector(backend, 2000);
+    Access::deliver(backend, *scopeEdgeSweep(430'000'000, 430'200'000, 0xA2, 0x01, 0x01));
+    check(modeReadOf(Access::issued(backend), 0x01) && modeWritesTo(Access::issued(backend), 0x01).empty(),
+          "a MAIN->SUB switch reads SUB's mode before writing anything");
+    // SUB answers Fixed: kept.
+    Access::forget(backend);
+    Access::deliver(backend, frame(cmd::kScope, scope::kMode, {0x01, 0x01}));
+    check(modeWritesTo(Access::issued(backend), 0x01).empty(),
+          "a SUB scope the operator left in Fixed is kept, not forced to SCROLL-F");
+    // SUB's slot is unread for one round trip: MAIN's slot 4 must not carry
+    // over, or a SUB Fixed on an operator slot would be ours for that moment.
+    Access::forget(backend);
+    backend.setPanCenter(QStringLiteral("0"), 430'050'000.0, IRadioBackend::PanCenterIntent::Drag);
+    Access::settleScope(backend);
+    check(edgeWrites(Access::issued(backend)).empty() && slotSelects(Access::issued(backend)).empty(),
+          "before SUB's slot reply its Fixed window is not ours: a drag writes nothing");
+    // Back to MAIN, which answers the mode read with Center before any of its
+    // sweeps arrive (the read is queued on the switch): initialised, on MAIN only.
+    // The sweep's own mode byte (Center) is a mode report, so the init
+    // write may ride on it or on the 27 14 reply; count both together.
+    Access::forget(backend);
+    Access::ageScopeSelector(backend, 2000);
+    Access::deliver(backend, *scopeEdgeSweep(145'400'000, 145'600'000, 0xA2, 0x00, 0x00));
+    check(modeReadOf(Access::issued(backend), 0x00), "a SUB->MAIN switch reads MAIN's mode");
+    Access::deliver(backend, frame(cmd::kScope, scope::kMode, {0x00, 0x00}));
+    const auto toMain = modeWritesTo(Access::issued(backend), 0x00);
+    check(toMain.size() == 1 && toMain.front().data[1] == 0x03
+              && modeWritesTo(Access::issued(backend), 0x01).empty(),
+          "a scope found in Center is initialised to SCROLL-F on that scope alone");
+}
+
+// A VFO move AetherSDR did not command (the dial) is followed; our own is not.
+void testScrollFFollowsTheDial()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::scrollF(backend);
+    Access::deliver(backend, frequencyEcho(14'050'000));
+    Access::deliver(backend, *scopeEdgeSweep(14'000'000, 14'100'000));
+
+    Access::forget(backend);
+    backend.setSliceFrequency(0, 14'095'000.0);
+    Access::deliver(backend, frequencyEcho(14'095'000));
+    Access::settleScope(backend);
+    check(edgeWrites(Access::issued(backend)).empty(),
+          "the echo of our own tune does not move the window (the GUI places it)");
+
+    Access::forget(backend);
+    Access::deliver(backend, frequencyEcho(14'097'000));
+    Access::settleScope(backend);
+    const auto edges = edgeWrites(Access::issued(backend));
+    check(edges.size() == 1 && edges.front().upperHz == 14'122'000,
+          "a dial move into the edge zone pans so the VFO sits 25 % inside");
+}
+
+// CW text keyer limits: rejected text emits nothing; 30 characters fit.
+void testCwTextLimits()
+{
+    TxTestAuthority authority;
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    const RadioCapabilities caps = backend.capabilities();
+    check(caps.cwTextMaxMessageChars == 30 && caps.cwTextMinWpm == 6 && caps.cwTextMaxWpm == 48,
+          "CWK publishes its 30-character, 6..48 WPM limits");
+    check(!backend.sendCwText(QStringLiteral("CQ ♥ TEST"), authority.operation).isEmpty(),
+          "non-Latin-1 CW text is rejected, not rewritten");
+    check(!backend.sendCwText(QStringLiteral("CQ*TEST"), authority.operation).isEmpty(),
+          "a Latin-1 character outside the CWK set is rejected");
+    check(!backend.sendCwText(QString(31, QLatin1Char('A')), authority.operation).isEmpty(),
+          "a 31-character message is rejected");
+    check(writes(Access::issued(backend), cmd::kCwMessage, std::nullopt).empty(),
+          "a rejected message emits no CI-V frame");
+    check(backend.sendCwText(QString(30, QLatin1Char('A')), authority.operation).isEmpty(),
+          "a 30-character message is accepted");
+    const auto sent = writes(Access::issued(backend), cmd::kCwMessage, std::nullopt);
+    check(sent.size() == 1 && sent.front().data.size() == 30,
+          "as exactly one bounded command 17 frame");
+}
+
+// 48 kHz mono in becomes ~24 kHz interleaved stereo out, on both feeds.
+void testReceiveAudioRatio()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    Access::sessionConnected(backend);
+    qint64 sliceBytes = 0;
+    int sliceBuffers = 0;
+    int speakerBuffers = 0;
+    QObject::connect(&backend, &IRadioBackend::sliceAudioFrameReady,
+                     [&](int, const PcmFrame& pcm) {
+                         ++sliceBuffers;
+                         sliceBytes += pcm.legacyStereo24().size();
+                     });
+    QObject::connect(&backend, &IRadioBackend::audioFrameReady,
+                     [&](const PcmFrame&) { ++speakerBuffers; });
+    constexpr int kIn = 4800;
+    for (int block = 0; block < 4; ++block) {
+        std::vector<float> mono(kIn);
+        for (int i = 0; i < kIn; ++i) {
+            mono[static_cast<std::size_t>(i)] =
+                0.25f * static_cast<float>(std::sin(2.0 * M_PI * 1000.0 * (block * kIn + i) / 48000.0));
+        }
+        Access::audio(backend, mono);
+    }
+    const qint64 frames = sliceBytes / static_cast<qint64>(2 * sizeof(float));
+    check(sliceBytes % static_cast<qint64>(2 * sizeof(float)) == 0,
+          "the per-slice feed is whole interleaved stereo frames");
+    check(frames > 4 * 2400 - 600 && frames <= 4 * 2400,
+          "4 x 4800 mono samples at 48 kHz become ~4 x 2400 stereo frames at 24 kHz");
+    check(sliceBuffers > 0 && sliceBuffers == speakerBuffers,
+          "every speaker buffer has its per-slice twin");
+}
+
+// The CI-V debug trace tags commands at the right index in each direction.
+QStringList g_civLines;
+QtMessageHandler g_previous = nullptr;
+void captureCiv(QtMsgType type, const QMessageLogContext& ctx, const QString& msg)
+{
+    if (ctx.category && std::strcmp(ctx.category, "aether.icom.civ") == 0) {
+        g_civLines << msg;
+        return;
+    }
+    if (g_previous) {
+        g_previous(type, ctx, msg);
+    }
+}
+
+QString lastLine(const QString& prefix)
+{
+    for (auto it = g_civLines.crbegin(); it != g_civLines.crend(); ++it) {
+        if (it->startsWith(prefix)) {
+            return *it;
+        }
+    }
+    return {};
+}
+
+void testTraceTags()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    QLoggingCategory::setFilterRules(QStringLiteral("aether.icom.civ.debug=true"));
+    g_previous = qInstallMessageHandler(captureCiv);
+
+    Access::deliver(backend, frame(cmd::kSetting, 0x06, {0x01, 0x01}));
+    const QString data = lastLine(QStringLiteral("RX <- 1a 06"));
+    check(data.contains(QLatin1String("cmd=1a")) && data.contains(QLatin1String("sub=06")),
+          "a four-byte RX reply is tagged with its command and subcommand");
+
+    Access::deliver(backend, frame(cmd::kReadFreq, std::nullopt, {0x00, 0x40, 0x07, 0x14, 0x00}));
+    const QString freq = lastLine(QStringLiteral("RX <- 03"));
+    check(freq.contains(QLatin1String("cmd=03")) && !freq.contains(QLatin1String("sub=")),
+          "a frequency reply is tagged 03 with no invented subcommand");
+
+    backend.setSliceAudioGain(0, 42);
+    const QString tx = lastLine(QStringLiteral("TX -> fe fe a4 e0 14 01"));
+    check(tx.contains(QLatin1String("cmd=14")) && tx.contains(QLatin1String("sub=01")),
+          "a TX frame decodes its tag past the envelope");
+
+    qInstallMessageHandler(g_previous);
+    QLoggingCategory::setFilterRules(QString());
+}
+
+// Health and civ.session separate the RS-BA1 lease from link liveness.
+void testLeaseKeys()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    Access::authenticateLease(backend);
+    const auto health = backend.healthSnapshot();
+    check(health.values.value(QStringLiteral("lease")).toString().startsWith(
+              QLatin1String("authenticated")),
+          "health reports the authenticated RS-BA1 lease");
+    check(health.values.contains(QStringLiteral("leaseage"))
+              && health.values.contains(QStringLiteral("leaseseq"))
+              && health.values.contains(QStringLiteral("leasecounts")),
+          "health exposes token age, sequence and reply counters");
+
+    QSignalSpy result(&backend, &IRadioBackend::extensionResult);
+    backend.invokeExtension(QStringLiteral("icom"), QStringLiteral("civ.session"), 7300, {});
+    check(result.count() == 1, "civ.session answers synchronously");
+    if (result.count() == 1) {
+        const QVariantMap lease = result.first().at(1).toMap();
+        check(lease.value(QStringLiteral("authenticated")).toBool()
+                  && lease.value(QStringLiteral("tokenRequestId")).toString().startsWith(
+                      QLatin1String("0x"))
+                  && lease.contains(QStringLiteral("reissuedTokens"))
+                  && lease.value(QStringLiteral("initialMaintenanceMs")).toInt() == 30000
+                  && lease.contains(QStringLiteral("transport")),
+              "civ.session returns the live lease and transport diagnostics");
+    }
+}
+
+// controls.scrub re-asserts the last known value, never a default, and
+// never drives PTT, the tuner or power.
+void testScrubReasserts()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-705");
+    const ControlSpec* rfGain = nullptr;
+    for (const ControlSpec& spec : controlSpecs()) {
+        if (spec.id == "rf.gain") {
+            rfGain = &spec;
+        }
+    }
+    check(rfGain != nullptr, "the registry has an rf.gain row");
+    if (!rfGain) {
+        return;
+    }
+    Access::forget(backend);
+    check(!backend.scrubDrive(*rfGain) && Access::issued(backend).empty(),
+          "an unknown RF gain is not scrubbed with the construction default");
+    Access::seedScrubValue(backend, "rf.gain", 37);
+    check(backend.scrubDrive(*rfGain), "a known RF gain is re-asserted");
+    const auto rf = writes(Access::issued(backend), cmd::kLevel, level::kRf);
+    check(rf.size() == 1 && decodeLevel(rf.front().data).value_or(-1) == percentToLevelRaw(37),
+          "at the last known 37%, not a default");
+
+    Access::forget(backend);
+    const QVariantMap scrub = backend.controlScrub(QString());
+    bool sawExcluded = false;
+    for (const QVariant& row : scrub.value(QStringLiteral("rows")).toList()) {
+        const QString id = row.toMap().value(QStringLiteral("id")).toString();
+        sawExcluded |= id == QLatin1String("ptt") || id == QLatin1String("tuner")
+            || id == QLatin1String("power");
+    }
+    check(scrub.value(QStringLiteral("checked")).toInt() > 0 && !sawExcluded,
+          "a full scrub has no PTT, tuner or power row");
+    check(!any(Access::issued(backend), keysTransmitter)
+              && writes(Access::issued(backend), cmd::kPower, std::nullopt).empty(),
+          "and emits no keying, tuner or power-off frame");
+}
+
+}  // namespace
+
+void testStandbyDisconnectGuards()
+{
+    using Access = IcomCivBackendTestAccess;
+    for (const auto& [model, item] : {std::pair{"IC-705", 73}, std::pair{"IC-7300MK2", 109}}) {
+        IcomCivBackend b;
+        Access::prepare(b, model);
+        check(profileFor(b.model()).remoteStandbyItem == item, "standby uses the model's own SET item");
+        QSignalSpy status(&b, &IRadioBackend::disconnectStatus);
+        QSignalSpy disconnected(&b, &IRadioBackend::disconnected);
+        b.disconnectRadio({.requestStandby = true});
+        check(status.count() == 1 && disconnected.count() == 1,
+              "standby without an authenticated native session reports a skip and disconnects");
+        const auto issued = Access::issued(b);
+        check(std::none_of(issued.begin(), issued.end(), [](const CivFrame& frame) {
+            return frame.cmd == cmd::kPower;
+        }), "standby without ownership does not send power-off");
+    }
+    check(!profileFor(*modelForId(0xA2)).remoteStandbyItem, "IC-9700 keeps its wake-only profile");
+
+    const auto runPreflight = [](bool standbyAllowed, bool radioTransmits) {
+        IcomStreamTestAccess::Frames sent;
+        IcomCivBackend b;
+        Access::prepare(b, "IC-7300MK2");
+        QSignalSpy disconnected(&b, &IRadioBackend::disconnected);
+        Access::ownStream(b, &sent);
+        b.disconnectRadio({.requestStandby = true});
+        const auto initialWrites = sent;
+        Access::deliver(b, {.cmd = kCivOk});
+        check(sent == initialWrites, "an unrelated ACK cannot advance the standby preflight");
+        Access::deliver(b, {.cmd = cmd::kSetting, .hasSub = true, .sub = settingSub::kMenu,
+                            .data = {0x00, 0x73, 0x01}});
+        check(sent == initialWrites, "the IC-705 SET reply cannot advance the MK2 preflight");
+        Access::deliver(b, {.cmd = cmd::kSetting, .hasSub = true, .sub = settingSub::kMenu,
+                            .data = {0x01, 0x09, static_cast<std::uint8_t>(standbyAllowed)}});
+        if (standbyAllowed) {
+            check(sent == initialWrites, "the SET reply alone cannot authorize a safety or power write");
+            Access::deliver(b, {.cmd = cmd::kControl, .hasSub = true, .sub = control::kPtt,
+                                .data = {0x00}}, 1, kBroadcastAddress);
+            check(sent == initialWrites, "an unsolicited RX report cannot authorize standby");
+            if (radioTransmits) {
+                Access::deliver(b, {.cmd = cmd::kControl, .hasSub = true, .sub = control::kPtt,
+                                    .data = {0x01}}, 1, kBroadcastAddress);
+            } else {
+                // The preflight is still waiting for the directed PTT reply.
+                b.disconnectRadio();
+            }
+        }
+        QCoreApplication::processEvents();
+        check(disconnected.count() == 1, "a skipped standby completes ordinary disconnect exactly once");
+        const auto issued = Access::issued(b);
+        check(std::none_of(issued.begin(), issued.end(), [](const CivFrame& frame) {
+            return frame.cmd == cmd::kPower;
+        }), "shutdown-only, TX and unconfirmed receive state do not send power-off");
+    };
+    runPreflight(false, false);
+    runPreflight(true, true);
+    runPreflight(true, false);
+}
+
+void testOwnedStandbyDisconnect()
+{
+    using Access = IcomCivBackendTestAccess;
+    const auto sentCount = [](const IcomCivBackend& backend, std::uint8_t command,
+                              std::uint8_t sub, const std::vector<std::uint8_t>& data) {
+        const auto issued = Access::issued(backend);
+        return std::count_if(issued.begin(), issued.end(), [&](const CivFrame& frame) {
+            return frame.cmd == command && frame.hasSub && frame.sub == sub && frame.data == data;
+        });
+    };
+    IcomStreamTestAccess::Frames sent;
+    IcomCivBackend b;
+    Access::prepare(b, "IC-7300MK2");
+    Access::forgetIdentity(b);
+    Access::sessionConnected(b);
+    Access::deliver(b, frame(cmd::kReadId, 0, {0xB6}));
+    Access::forget(b);
+    Access::ownStream(b, &sent);
+
+    QSignalSpy status(&b, &IRadioBackend::disconnectStatus);
+    QSignalSpy disconnected(&b, &IRadioBackend::disconnected);
+    QSignalSpy monitor(&b, &IRadioBackend::audioFrameReady);
+    QSignalSpy slices(&b, &IRadioBackend::sliceAudioFrameReady);
+    const std::vector<float> mono(4096, 0.25f);
+    Access::audio(b, mono);
+    const PcmFrame queued = monitor.isEmpty() ? PcmFrame{} : qvariant_cast<PcmFrame>(monitor.last().first());
+    check(queued.current() && !slices.isEmpty(), "speaker and slice audio are live before standby");
+    monitor.clear();
+    slices.clear();
+
+    b.disconnectRadio({.requestStandby = true});
+    const IcomStreamTestAccess::Frames entryWrites{
+        cmdReadSetting(0xB6, 109), buildFrameSub(0xB6, cmd::kControl, control::kPtt), cmdAbortCwMessage(0xB6)};
+    check(sent == entryWrites,
+          "Disconnect clears radio-buffered CW before waiting for any reply, without unkeying or powering off");
+    Access::deliver(b, frame(kCivOk, std::nullopt, {}));
+    check(sent == entryWrites, "the CW abort ACK cannot authorize standby");
+    Access::audio(b, mono);
+    check(!queued.current() && monitor.isEmpty() && slices.isEmpty(),
+          "standby entry retires queued RX audio and stops publishing new frames");
+    check(sentCount(b, cmd::kSetting, settingSub::kMenu, {0x01, 0x09}) == 1
+              && sentCount(b, cmd::kPower, 0, {}) == 0,
+          "owned standby requires a read of the MK2 power-off setting");
+    Access::deliver(b, frame(cmd::kSetting, settingSub::kMenu, {0x01, 0x09, 0x01}));
+    Access::deliver(b, frame(cmd::kControl, control::kPtt, {0x00}));
+    Access::deliver(b, frame(kCivOk, std::nullopt, {})); // ACK from a safety write
+    check(sentCount(b, cmd::kControl, control::kPtt, {0x00}) == 1
+              && sentCount(b, cmd::kControl, control::kPtt, {}) == 2
+              && sentCount(b, cmd::kPower, 0, {}) == 0,
+          "the first RX reply sends safety writes, then only the second RX reply can authorize power-off");
+    if (b.isConnected()) {
+        Access::deliver(b, frame(cmd::kControl, control::kPtt, {0x00}));
+    }
+    check(sentCount(b, cmd::kPower, 0, {}) == 1 && disconnected.isEmpty(),
+          "the second directed RX reply sends power-off once and waits for the ACK");
+    TxTestAuthority authority;
+    b.setKeying(true, authority.operation);
+    if (b.isConnected()) {
+        Access::deliver(b, frame(cmd::kControl, control::kPtt, {0x00}));
+        QCoreApplication::processEvents();
+    }
+    check(sentCount(b, cmd::kControl, control::kPtt, {0x01}) == 0 && disconnected.isEmpty(),
+          "standby pending refuses keying and a typed reply cannot complete power-off");
+    if (b.isConnected()) {
+        Access::deliver(b, frame(kCivOk, std::nullopt, {}));
+        QCoreApplication::processEvents();
+    }
+    check(disconnected.count() == 1 && !status.isEmpty()
+              && status.last().first().toString().contains(QStringLiteral("accepted"))
+              && sentCount(b, cmd::kControl, control::kPtt, {0x00}) == 1,
+          "a power ACK reports acceptance and disconnects once without repeating the safety writes");
+
+    IcomCivBackend keyed;
+    Access::prepare(keyed, "IC-7300MK2");
+    Access::ownStream(keyed);
+    Access::expectPttConfirmation(keyed, false);
+    QSignalSpy keyedDisconnected(&keyed, &IRadioBackend::disconnected);
+    keyed.disconnectRadio({.requestStandby = true});
+    check(sentCount(keyed, cmd::kSetting, settingSub::kMenu, {0x01, 0x09}) == 0
+              && keyedDisconnected.count() == 1,
+          "a keyed radio skips the standby preflight and disconnects normally");
+
+    IcomCivBackend ic705;
+    Access::prepare(ic705, "IC-705");
+    Access::ownStream(ic705);
+    QSignalSpy ic705Disconnected(&ic705, &IRadioBackend::disconnected);
+    ic705.disconnectRadio({.requestStandby = true});
+    check(sentCount(ic705, cmd::kSetting, settingSub::kMenu, {0x00, 0x73}) == 1,
+          "IC-705 standby reads SET 0073");
+    Access::deliver(ic705, frame(cmd::kSetting, settingSub::kMenu, {0x00, 0x73, 0x00}));
+    QCoreApplication::processEvents();
+    check(sentCount(ic705, cmd::kPower, 0, {}) == 0 && ic705Disconnected.count() == 1,
+          "IC-705 Shutdown only skips power-off and disconnects once");
+}
+
+void testInterruptedStandbyOutcome()
+{
+    using Access = IcomCivBackendTestAccess;
+    for (const bool acknowledged : {false, true}) {
+        QStringList events;
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-7300MK2");
+        Access::ownStream(backend);
+        QObject::connect(&backend, &IRadioBackend::disconnectStatus, &backend,
+                         [&](const QString& message) { events.append(message); });
+        QObject::connect(&backend, &IRadioBackend::disconnected, &backend,
+                         [&] { events.append(QStringLiteral("disconnected")); });
+        backend.disconnectRadio({.requestStandby = true});
+        Access::deliver(backend, frame(cmd::kSetting, settingSub::kMenu, {0x01, 0x09, 0x01}));
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0}));
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0}));
+        if (acknowledged) {
+            Access::deliver(backend, frame(kCivOk, std::nullopt, {}));
+        }
+        backend.disconnectRadio();
+        QCoreApplication::processEvents();
+        const QString outcome = acknowledged ? QStringLiteral("accepted") : QStringLiteral("unconfirmed");
+        check(events.size() == 3 && events.at(1).contains(outcome)
+                  && events.last() == QStringLiteral("disconnected"),
+              "a plain disconnect reports the known or unconfirmed power outcome once before teardown");
+    }
+}
+
+void testRadioModelStandbyConsent()
+{
+    // Observe the real backend's SET query at the injected serial writer.
+    const auto requestsStandby = [](bool wake, bool standby, bool explicitDisconnect) {
+        IcomSettings::setWakeOnConnect(wake);
+        IcomSettings::setStandbyOnDisconnect(standby);
+        IcomStreamTestAccess::Frames sent;
+        RadioModel radio;
+        auto owned = std::make_unique<IcomCivBackend>();
+        IcomCivBackend* backend = owned.get();
+        radio.setBackendForTest(std::move(owned), QStringLiteral("icom"));
+        IcomCivBackendTestAccess::prepare(*backend, "IC-705");
+        IcomCivBackendTestAccess::ownStream(*backend, &sent);
+        if (explicitDisconnect) {
+            radio.disconnectFromRadio(true);
+        } else {
+            radio.disconnectFromRadio();
+        }
+        return std::ranges::count(sent, cmdReadSetting(0xA4, 73)) == 1;
+    };
+    check(!requestsStandby(true, false, true), "wake alone does not authorize standby on explicit Disconnect");
+    check(requestsStandby(false, true, true), "standby alone authorizes the explicit Disconnect preflight");
+    check(!requestsStandby(false, true, false), "an ordinary teardown never requests standby");
+    IcomSettings::reset();
+}
+
+int main(int argc, char** argv)
+{
+    TestSettingsProfile profile(QStringLiteral("icom-backend-seam-test"));
+    if (!profile.isValid()) {
+        return 1;
+    }
+    QCoreApplication app(argc, argv);
+    AppSettings::instance().load();
+    qRegisterMetaType<SliceDelta>("SliceDelta");
+    qRegisterMetaType<MeterDef>("MeterDef");
+
+    testDisconnectRetiresSession();
+    testStaleGenerationDropped();
+    testStandbyDisconnectGuards();
+    testOwnedStandbyDisconnect();
+    testInterruptedStandbyOutcome();
+    testRadioModelStandbyConsent();
+    testSwrMinimumHold();
+    testIc705PreampFrequencyRanges();
+    testRangePreampReadPrecedesQueuedMeters();
+    testReconnectSMeterWaitsForFrequency();
+    testIc9700PreampWireState();
+    testWaiterLifetime(app);
+    testCapabilityFlags();
+    testClientTransverterQualification();
+    testTuneDriveRestore();
+    testTunePowerAppliesLive();
+    testWfmRefusesTransmit();
+    testPcAudioRestoresUsb();
+    testCompoundModeWrite();
+    testPassbandDecomposition();
+    testPanIntents();
+    testScrollFPanIntents();
+    testScrollFFollowsTheDial();
+    testScopeSelectorChangeReadsTheOtherScope();
+    testDualScopeFollowsOneScope();
+    testIc7110MainVfoAndSelectedBand();
+    testIc7110RegionalReadbackAndTune();
+    testIc7110RapidMainVfoEdits();
+    testIc7110DualwatchAndScopeSource();
+    testIc7110SourceChangeRetiresGestures();
+    testIc705IdentityGatesAudioAndTxSlice();
+    testIc7110MonitorAudio();
+    testScrollFEdgePanCrossesRangeBoundary();
+    testScrollFEdgeWriteThrottle();
+    testScrollFReselectsSlotOnRangeChange();
+    testScrollFRefusalFallsBackToCenter();
+    testFixedOnOperatorSlotRefusesGestures();
+    testZoomPlacementFollowsScopeMode();
+    testScopeStartupInitialisesFromRadio();
+    testScopeStartupKeepsTheOperatorsSlot();
+    testRefusedTuneDropsItsQueuedWindow();
+    testCorrectiveDragSurvivesAnUnconfirmedWrite();
+    testFixedClickReclaimsSlotFour();
+    testRefusedTuneDropsItsSlotSelect();
+    testScrollCUsesNoEdgeSlot();
+    testScopeFallbackCancelsQueuedScrollF();
+    testScrollFSeedHoldsTheVfo();
+    testOperatorPickEndsStartupInit();
+    testViewHoldFollowsScopeMode();
+    testZeroWidthSweepKeepsTheHold();
+    testStaleSlotReadDoesNotOverrideOurSelect();
+    testCwTextLimits();
+    testReceiveAudioRatio();
+    testTraceTags();
+    testLeaseKeys();
+    testScrubReasserts();
+
+    if (g_failures == 0) {
+        std::printf("icom_backend_seam_test: all checks passed\n");
+    }
+    return g_failures == 0 ? 0 : 1;
+}
