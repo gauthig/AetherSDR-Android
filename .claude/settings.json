@@ -1,0 +1,41 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)",
+      "Bash(git add *)", "Bash(git commit *)", "Bash(git switch *)", "Bash(git checkout -b *)",
+      "Bash(git fetch *)", "Bash(git pull *)", "Bash(git worktree *)", "Bash(git push -u origin *)",
+      "Bash(gh issue *)", "Bash(gh pr create *)", "Bash(gh pr view *)", "Bash(gh pr list *)",
+      "Bash(gh pr checks *)", "Bash(gh pr edit *)", "Bash(gh run *)", "Bash(gh label *)",
+      "Bash(gh auth status)",
+      "Bash(cmake *)", "Bash(ninja *)", "Bash(ctest *)", "Bash(./gradlew *)",
+      "Bash(python scripts/*)", "Bash(python tests/*)", "Bash(gitleaks *)",
+      "Bash(adb devices *)", "Bash(adb -e *)", "Bash(emulator *)", "Bash(avdmanager *)",
+      "PowerShell(git status *)", "PowerShell(git diff *)", "PowerShell(git log *)", "PowerShell(git show *)",
+      "PowerShell(git add *)", "PowerShell(git commit *)", "PowerShell(git switch *)", "PowerShell(git checkout -b *)",
+      "PowerShell(git fetch *)", "PowerShell(git pull *)", "PowerShell(git worktree *)", "PowerShell(git push -u origin *)",
+      "PowerShell(gh issue *)", "PowerShell(gh pr create *)", "PowerShell(gh pr view *)", "PowerShell(gh pr list *)",
+      "PowerShell(gh pr checks *)", "PowerShell(gh pr edit *)", "PowerShell(gh run *)", "PowerShell(gh label *)",
+      "PowerShell(gh auth status)",
+      "PowerShell(cmake *)", "PowerShell(ninja *)", "PowerShell(ctest *)", "PowerShell(./gradlew *)",
+      "PowerShell(python scripts/*)", "PowerShell(python tests/*)", "PowerShell(gitleaks *)",
+      "PowerShell(./scripts/preflight.ps1*)", "PowerShell(scripts/preflight.ps1*)",
+      "PowerShell(adb devices *)", "PowerShell(adb -e *)", "PowerShell(emulator *)", "PowerShell(avdmanager *)"
+    ],
+    "ask": [
+      "Bash(git push *)", "Bash(git merge *)", "Bash(git rebase *)",
+      "Bash(gh repo *)", "Bash(gh release *)", "Bash(gh secret *)", "Bash(gh pr merge *)", "Bash(gh api *)",
+      "Bash(sdkmanager *)", "Bash(winget *)", "Bash(adb install *)", "Bash(adb -d *)", "Bash(adb -s *)",
+      "PowerShell(git push *)", "PowerShell(git merge *)", "PowerShell(git rebase *)",
+      "PowerShell(gh repo *)", "PowerShell(gh release *)", "PowerShell(gh secret *)", "PowerShell(gh pr merge *)", "PowerShell(gh api *)",
+      "PowerShell(sdkmanager *)", "PowerShell(winget *)", "PowerShell(adb install *)", "PowerShell(adb -d *)", "PowerShell(adb -s *)"
+    ],
+    "deny": [
+      "Bash(git push --force*)", "Bash(git push -f*)", "Bash(git push * --force*)", "Bash(git push * -f*)",
+      "Bash(git reset --hard*)", "Bash(git filter-branch*)", "Bash(git filter-repo*)", "Bash(git clean -fdx*)",
+      "PowerShell(git push --force*)", "PowerShell(git push -f*)", "PowerShell(git push * --force*)", "PowerShell(git push * -f*)",
+      "PowerShell(git reset --hard*)", "PowerShell(git filter-branch*)", "PowerShell(git filter-repo*)", "PowerShell(git clean -fdx*)",
+      "Read(**/.env)", "Read(**/.env.*)", "Read(**/*.jks)", "Read(**/*.keystore)",
+      "Read(**/keystore.properties)", "Read(**/signing*.properties)", "Read(**/local.properties)"
+    ]
+  }
+}

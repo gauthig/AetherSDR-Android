@@ -1,0 +1,21 @@
+# Reviewed 2026-12-12: upstream false positives (checksums, a public GPG fingerprint, test placeholders,
+# the public SmartLink Auth0 client ID, library internals). No real secrets.
+docs/upstream/claude/skills/tag-release/scripts/check_release_assets.py:generic-api-key:42
+scripts/setup/setup-macos-deps.sh:generic-api-key:78
+scripts/setup/setup-hidapi.ps1:generic-api-key:22
+scripts/setup/setup-qtkeychain.ps1:generic-api-key:24
+src/core/backends/flex/SmartLinkClient.h:generic-api-key:131
+tests/async_log_writer_test.cpp:generic-api-key:710
+tests/ft8_agent_test.cpp:generic-api-key:210
+tests/issue_report_test.cpp:generic-api-key:53
+tests/microham_trio_session_test.cpp:generic-api-key:516
+tests/qrz_callsign_test.cpp:generic-api-key:257
+tests/wspr_agent_test.cpp:generic-api-key:152
+third_party/zstd/lib/common/xxhash.h:generic-api-key:4913
+third_party/zstd/lib/common/xxhash.h:generic-api-key:4962
+third_party/sqlite/sqlite3.c:generic-api-key:142889
+third_party/sqlite/sqlite3.c:generic-api-key:143045
+third_party/sqlite/sqlite3.c:generic-api-key:143137
+third_party/sqlite/sqlite3.c:generic-api-key:259630
+tools/ft8-agent/agent.c:generic-api-key:2175
+tools/wspr-agent/agent.c:generic-api-key:1763
